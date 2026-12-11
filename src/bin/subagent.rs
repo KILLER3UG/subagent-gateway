@@ -73,6 +73,9 @@ enum Command {
     /// Accept a subagent's work after reviewing it
     Accept {
         id: String,
+        /// The review key `subagent run` printed when it started the job
+        #[arg(long)]
+        key: String,
         #[arg(long)]
         note: Option<String>,
     },
@@ -80,6 +83,9 @@ enum Command {
     Reject {
         id: String,
         note: String,
+        /// The review key `subagent run` printed when it started the job
+        #[arg(long)]
+        key: String,
         /// Send the note back to the subagent and wait for another attempt
         #[arg(long)]
         retry: bool,
@@ -205,7 +211,7 @@ async fn wait_for(client: &Client, id: &str, follow: bool) -> Value {
 
 /// Print the evidence for every run since the last accepted one, on stderr:
 /// stdout stays reserved for the subagent's answer.
-fn print_review(review: &Value) {
+fn print_review(review: &Value, key: Option<&str>) {
     let id = review["job_id"].as_str().unwrap_or("");
     let rounds = review["rounds"].as_array().cloned().unwrap_or_default();
     let open = rounds
@@ -238,6 +244,12 @@ fn print_review(review: &Value) {
                 file["change"].as_str().unwrap_or("?"),
                 file["path"].as_str().unwrap_or("?")
             );
+            for line in file["diff"].as_str().unwrap_or("").lines() {
+                eprintln!("      {line}");
+            }
+            if let Some(reason) = file["no_diff"].as_str() {
+                eprintln!("      (no diff: {reason})");
+            }
         }
         for gap in list(&report["file_gaps"]) {
             eprintln!("  (incomplete: {gap})");
@@ -272,9 +284,12 @@ fn print_review(review: &Value) {
         Some("pending") if matches!(review["status"].as_str(), Some("queued" | "running")) => {
             eprintln!("\nstill running; wait for it to finish before deciding")
         }
-        Some("pending") => eprintln!(
-            "\nNOT ACCEPTED YET. Check the work above, then run one of:\n  subagent accept {id}\n  subagent reject {id} \"what is wrong\" --retry"
-        ),
+        Some("pending") => {
+            let key = key.unwrap_or("<REVIEW KEY>");
+            eprintln!(
+                "\nNOT ACCEPTED YET. Check the work above, then run one of:\n  subagent accept {id} --key {key}\n  subagent reject {id} \"what is wrong\" --retry --key {key}"
+            )
+        }
         Some(state) => eprintln!("\nreview: {state}"),
         None => eprintln!("\nno review recorded for this job"),
     }
@@ -287,12 +302,12 @@ fn list(value: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-async fn show_review(client: &Client, id: &str) {
+async fn show_review(client: &Client, id: &str, key: Option<&str>) {
     match client
         .call(reqwest::Method::GET, &format!("/jobs/{id}/review"), None)
         .await
     {
-        Ok(review) => print_review(&review),
+        Ok(review) => print_review(&review, key),
         Err(error) => die(format!("could not load the review: {error}")),
     }
 }
@@ -308,7 +323,7 @@ async fn decide(client: &Client, id: &str, body: Value) -> Value {
 }
 
 /// Wait for a run, print its answer on stdout and its review on stderr.
-async fn finish_run(client: &Client, id: &str, follow: bool) {
+async fn finish_run(client: &Client, id: &str, key: Option<&str>, follow: bool) {
     let job = wait_for(client, id, follow).await;
     let status = job.get("status").and_then(Value::as_str).unwrap_or("");
     let done = status == "done";
@@ -322,7 +337,7 @@ async fn finish_run(client: &Client, id: &str, follow: bool) {
             job.get("error").and_then(Value::as_str).unwrap_or(status)
         );
     }
-    show_review(client, id).await;
+    show_review(client, id, key).await;
     if !done {
         std::process::exit(1);
     }
@@ -390,11 +405,16 @@ async fn main() {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            // Shown up front: if this process is killed while waiting, the key
+            // would otherwise be lost.
+            let key = job.get("review_key").and_then(Value::as_str);
+            eprintln!("job {id}");
+            eprintln!("review key {} (needed to accept or reject; not shown again later)", key.unwrap_or("?"));
             if detach {
                 println!("{id}");
                 return;
             }
-            finish_run(&client, &id, follow).await;
+            finish_run(&client, &id, key, follow).await;
         }
         Command::List { status } => {
             let path = match status {
@@ -466,16 +486,17 @@ async fn main() {
                 Err(error) => die(error),
             }
         }
-        Command::Review { id } => show_review(&client, &id).await,
-        Command::Accept { id, note } => {
-            decide(&client, &id, json!({ "decision": "accept", "note": note })).await;
+        Command::Review { id } => show_review(&client, &id, None).await,
+        Command::Accept { id, key, note } => {
+            let body = json!({ "decision": "accept", "key": key, "note": note });
+            decide(&client, &id, body).await;
             println!("accepted {id}");
         }
-        Command::Reject { id, note, retry } => {
-            let body = json!({ "decision": "reject", "note": note, "retry": retry });
+        Command::Reject { id, note, key, retry } => {
+            let body = json!({ "decision": "reject", "key": key, "note": note, "retry": retry });
             decide(&client, &id, body).await;
             if retry {
-                finish_run(&client, &id, false).await;
+                finish_run(&client, &id, Some(&key), false).await;
             } else {
                 println!("rejected {id}");
             }

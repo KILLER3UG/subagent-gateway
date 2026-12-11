@@ -42,8 +42,9 @@ LM Studio · OpenAI · Anthropic · Gemini · OpenRouter · any CLI agent
   `search_files`), `web_fetch`, and an opt-in `run_command`. Tools are sandboxed to the job's
   workspace.
 - **Multi-turn sessions** - continue any finished subagent with `POST /jobs/{id}/messages`.
-- **Review before accepting** - each run ends with a report of the files changed and commands
-  run, as seen by the gateway, and stays `pending` until the main agent accepts or rejects it.
+- **Review before accepting** - each run ends with a report of the files changed (with line
+  diffs) and commands run, as seen by the gateway, and stays `pending` until the main agent
+  accepts or rejects it. Subagents cannot decide their own review.
 - **Live dashboard** - every job streams over SSE; click a card for its transcript.
 - **Parallelism** - up to `SUBAGENT_MAX_PARALLEL` subagents at once (default 4), the rest queue.
 
@@ -142,8 +143,8 @@ subagent run [OPTIONS] <TASK>      start a subagent and wait for its answer
 subagent list [--status STATUS]    recent jobs
 subagent show <ID> [--follow]      transcript + output
 subagent review <ID>               files changed, commands run and their results
-subagent accept <ID> [--note TEXT]  accept the work
-subagent reject <ID> <NOTE> [--retry]  reject it; --retry sends the note back to the subagent
+subagent accept <ID> --key <KEY> [--note TEXT]  accept the work
+subagent reject <ID> <NOTE> --key <KEY> [--retry]  reject it; --retry sends the note back to the subagent
 subagent cancel <ID>              stop a running subagent
 subagent providers               registered providers
 subagent models                  every available provider/model
@@ -152,6 +153,9 @@ subagent dashboard               open the dashboard
 
 `subagent run` prints only the final answer on stdout (exit 0), so a harness can capture it
 cleanly; diagnostics and the review report go to stderr, and failures exit 1.
+
+`<KEY>` is the job's review key, which `subagent run` prints on stderr. It is given only to
+whoever started the job; a lost key cannot be recovered.
 
 ## Wiring other harnesses
 
@@ -162,7 +166,8 @@ When you need a subtask done by another model, run:
   subagent run --workspace <repo> --label claude-code --follow "<task>"
 `subagent models` lists what is available. Do not trust its answer yet: read the review on
 stderr, inspect the changed files yourself and check the commands' results. Then run
-`subagent accept <id>`, or `subagent reject <id> "what is wrong" --retry`.
+`subagent accept <id> --key <key>`, or `subagent reject <id> "what is wrong" --retry --key <key>`.
+The review key is on stderr too: keep it, and never put it in a subagent's task or context.
 ```
 
 Codex CLI and Gemini CLI work the same way through their shell tools. A native MCP server
@@ -177,13 +182,13 @@ for harnesses that prefer tools over shells is on the roadmap.
 | DELETE | `/providers/{name}` | remove a provider |
 | POST | `/providers/{name}/detect` | re-run detection and discovery |
 | GET | `/models` | flat list of provider/models |
-| POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, max_turns?, label?}` |
+| POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, max_turns?, label?}`; the reply's `review_key` is needed to review it |
 | GET | `/jobs?status=&limit=` | list jobs |
 | GET | `/jobs/{id}` | job detail: transcript + events |
 | POST | `/jobs/{id}/cancel` | ask a running job to stop |
 | POST | `/jobs/{id}/messages` | continue the session `{message}` |
 | GET | `/jobs/{id}/review` | review state plus the evidence from each run |
-| POST | `/jobs/{id}/review` | decide it `{decision: "accept" or "reject", note?, retry?}` |
+| POST | `/jobs/{id}/review` | decide it `{decision: "accept" or "reject", key, note?, retry?}` |
 | GET | `/jobs/{id}/events` | SSE stream for one job (replays history, then live) |
 | GET | `/events` | SSE stream for all jobs (the dashboard) |
 | GET | `/` | dashboard |
@@ -207,6 +212,9 @@ Environment variables (or a `.env` file):
 
 - Binds to localhost by default; set `GATEWAY_TOKEN` before exposing it further.
 - The shell tool can run anything on your machine - it is off unless `SUBAGENT_ALLOW_SHELL=1`.
+- The review key stops a subagent from approving itself through the CLI or API. It is not full
+  isolation: a subagent with a shell (or a CLI agent) runs as your user, so it could still edit
+  the gateway's database directly.
 - File tools are sandboxed to the job's workspace, and API keys never leave the server
   (responses omit them).
 

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::dto::{Decision, JobRequest, MessageRequest, ReviewRequest};
 use crate::error::{AppError, AppResult};
 use crate::jobs::{cancel_job, continue_job, review_job, submit_job};
-use crate::review::concerns;
+use crate::review::{concerns, Report};
 use crate::state::AppState;
 use crate::store::{JobEvent, JobRow};
 
@@ -22,16 +22,25 @@ pub struct JobDetail {
     pub events: Vec<JobEvent>,
 }
 
+/// The only response that carries the review key.
+#[derive(Serialize)]
+pub struct CreatedJob {
+    #[serde(flatten)]
+    pub job: JobRow,
+    pub review_key: Option<String>,
+}
+
 pub async fn create(
     State(state): State<AppState>,
     Json(body): Json<JobRequest>,
-) -> AppResult<(StatusCode, Json<JobRow>)> {
+) -> AppResult<(StatusCode, Json<CreatedJob>)> {
     let id = submit_job(&state, body, "api").await?;
     let job = state
         .store
         .get_job(&id)?
         .ok_or_else(|| AppError::Internal("job disappeared".into()))?;
-    Ok((StatusCode::ACCEPTED, Json(job)))
+    let review_key = state.store.review_key(&id)?;
+    Ok((StatusCode::ACCEPTED, Json(CreatedJob { job, review_key })))
 }
 
 pub async fn list(
@@ -101,12 +110,13 @@ pub async fn get_review(
         .store
         .get_job(&id)?
         .ok_or_else(|| AppError::NotFound(format!("unknown job: {id}")))?;
-    let rounds: Vec<Value> = state
-        .store
-        .reviews(&id)?
-        .into_iter()
-        .map(|round| {
-            let warnings = concerns(&round.report);
+    let rounds = state.store.reviews(&id)?;
+    let reports: Vec<&Report> = rounds.iter().map(|round| &round.report).collect();
+    let rounds: Vec<Value> = rounds
+        .iter()
+        .enumerate()
+        .map(|(index, round)| {
+            let warnings = concerns(&round.report, &reports[index + 1..]);
             let mut value = serde_json::to_value(round).unwrap_or(Value::Null);
             value["concerns"] = json!(warnings);
             value
@@ -129,7 +139,7 @@ pub async fn decide_review(
     if accept && body.retry {
         return Err(AppError::BadRequest("retry only applies to a rejection".into()));
     }
-    review_job(&state, &id, accept, body.note.as_deref())?;
+    review_job(&state, &id, &body.key, accept, body.note.as_deref())?;
     if body.retry {
         let note = body.note.unwrap_or_default();
         let message = format!("Your work was reviewed and rejected. Fix this:\n{note}");

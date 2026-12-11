@@ -49,6 +49,9 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         request.tools.as_deref(),
         max_turns,
     )?;
+    state
+        .store
+        .set_review_key(&job_id, &Uuid::new_v4().simple().to_string())?;
 
     let first_user_message = match request.context {
         Some(context) if !context.is_empty() => {
@@ -313,11 +316,26 @@ fn open_review(
 }
 
 /// Record the main agent's verdict on a job's latest run.
-pub fn review_job(state: &AppState, job_id: &str, accept: bool, note: Option<&str>) -> AppResult<()> {
+///
+/// `key` proves the caller started the job. Only the reply to "create job"
+/// contains it, so the subagent doing the work never sees it.
+pub fn review_job(
+    state: &AppState,
+    job_id: &str,
+    key: &str,
+    accept: bool,
+    note: Option<&str>,
+) -> AppResult<()> {
     let job = state
         .store
         .get_job(job_id)?
         .ok_or_else(|| AppError::NotFound(format!("unknown job: {job_id}")))?;
+    if state.store.review_key(job_id)?.as_deref() != Some(key) {
+        return Err(AppError::Forbidden(
+            "wrong or missing review key: only whoever started this job can accept or reject it"
+                .into(),
+        ));
+    }
     if job.status == "running" || job.status == "queued" {
         return Err(AppError::BadRequest("job is still running".into()));
     }

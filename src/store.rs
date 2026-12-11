@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS reviews (
     decided_at TEXT,
     PRIMARY KEY (job_id, round)
 );
+-- The secret that lets whoever started a job accept or reject it. Kept out of
+-- `jobs` so that it never appears in a job listing.
+CREATE TABLE IF NOT EXISTS review_keys (
+    job_id TEXT PRIMARY KEY,
+    key TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_messages_job ON messages(job_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_job ON events(job_id, seq);
 "#;
@@ -242,6 +248,28 @@ impl JobStore {
             events.push(row?);
         }
         Ok(events)
+    }
+
+    pub fn set_review_key(&self, job_id: &str, key: &str) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO review_keys (job_id, key) VALUES (?1, ?2)",
+            params![job_id, key],
+        )?;
+        Ok(())
+    }
+
+    /// Only for checking a verdict and for answering whoever created the job:
+    /// no other response may contain it.
+    pub fn review_key(&self, job_id: &str) -> AppResult<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT key FROM review_keys WHERE job_id = ?1",
+                params![job_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn open_review(&self, job_id: &str, report: &Report) -> AppResult<()> {

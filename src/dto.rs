@@ -67,6 +67,9 @@ pub enum Decision {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReviewRequest {
     pub decision: Decision,
+    /// The `review_key` returned when the job was created.
+    #[serde(default)]
+    pub key: String,
     #[serde(default)]
     pub note: Option<String>,
     /// On reject: send the note back to the subagent as its next message.

@@ -678,19 +678,27 @@ async fn a_review_reports_what_the_subagent_really_did() {
 
     let rounds = state.store.reviews(&job.id).unwrap();
     let report = &rounds[0].report;
-    assert_eq!(
-        serde_json::to_value(&report.files).unwrap(),
-        json!([
-            { "path": "new.txt", "change": "created" },
-            { "path": "old.txt", "change": "modified" },
-        ])
-    );
+    let files: Vec<(&str, Value)> = report
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), serde_json::to_value(file.change).unwrap()))
+        .collect();
+    assert_eq!(files, [("new.txt", json!("created")), ("old.txt", json!("modified"))]);
+    // The diffs show the lines themselves, not just which files changed.
+    let created = report.files[0].diff.as_deref().unwrap();
+    assert!(created.contains("+new"), "{created}");
+    let modified = report.files[1].diff.as_deref().unwrap();
+    assert!(modified.contains("-original") && modified.contains("+changed"), "{modified}");
     assert_eq!(report.skipped_dirs, ["node_modules"]);
     assert!(report.file_gaps.is_empty(), "{:?}", report.file_gaps);
     assert_eq!(report.commands.len(), 1);
     assert_eq!(report.commands[0].exit_code, Some(3));
     assert!(report.commands[0].output.contains("broken"));
     assert!(report.commands_visible && report.final_answer && !report.shared_workspace);
+    assert_eq!(
+        subagent_gateway::review::concerns(report, &[]),
+        ["command still fails (exit 3): echo broken && exit 3"]
+    );
 }
 
 #[tokio::test]
@@ -718,8 +726,84 @@ async fn a_review_notices_deleted_files_and_unfinished_runs() {
     });
     assert_eq!(
         serde_json::to_value(&report.files).unwrap(),
-        json!([{ "path": "old.txt", "change": "deleted" }])
+        json!([{ "path": "old.txt", "change": "deleted",
+                 "diff": "@@ -1 +0,0 @@\n-changed\n\\ No newline at end of file\n" }])
     );
+}
+
+#[test]
+fn diffs_leave_out_secrets_binaries_and_huge_files() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let before = subagent_gateway::review::snapshot(root, &root.join("data"));
+    std::fs::write(root.join(".env"), "API_KEY=hunter2").unwrap();
+    std::fs::write(root.join(".env.example"), "API_KEY=").unwrap();
+    std::fs::write(root.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
+    std::fs::write(root.join("huge.txt"), "x\n".repeat(200_000)).unwrap();
+    let after = subagent_gateway::review::snapshot(root, &root.join("data"));
+    let report = subagent_gateway::review::build_report(subagent_gateway::review::RunEvidence {
+        outcome: "done",
+        before: &before,
+        after: &after,
+        messages: &[],
+        commands_visible: true,
+        shared_workspace: false,
+    });
+    let reasons: Vec<(&str, Option<&str>)> = report
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.no_diff.as_deref()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (".env", Some("may hold secrets")),
+            (".env.example", None),
+            ("huge.txt", Some("file too large")),
+            ("image.bin", Some("not a text file")),
+        ]
+    );
+    assert!(!serde_json::to_string(&report).unwrap().contains("hunter2"));
+}
+
+#[test]
+fn only_a_commands_last_run_counts() {
+    use subagent_gateway::review::{concerns, CommandRun, Report};
+    let run = |command: &str, exit_code: Option<i32>| CommandRun {
+        command: command.into(),
+        cwd: None,
+        exit_code,
+        output: String::new(),
+    };
+    let report = |commands: Vec<CommandRun>| Report {
+        outcome: "done".into(),
+        files: Vec::new(),
+        file_gaps: Vec::new(),
+        skipped_dirs: Vec::new(),
+        commands,
+        commands_visible: true,
+        final_answer: true,
+        shared_workspace: false,
+    };
+    let first = report(vec![
+        run("cargo test", Some(101)),
+        run("cargo test", Some(0)),  // fixed: not flagged
+        run("cargo build", Some(0)),
+        run("cargo build", Some(1)), // broken again: flagged
+        run("sleep 999", None),      // timed out: flagged
+        run("make lint", Some(2)),   // fixed in the next run
+    ]);
+    assert_eq!(
+        concerns(&first, &[]),
+        [
+            "command still fails (exit 1): cargo build",
+            "command still fails (no exit code): sleep 999",
+            "command still fails (exit 2): make lint",
+        ]
+    );
+    let second = report(vec![run("make lint", Some(0))]);
+    assert_eq!(concerns(&first, &[&second]).len(), 2);
+    assert!(concerns(&second, &[]).is_empty());
 }
 
 #[tokio::test]
@@ -741,10 +825,11 @@ async fn a_review_is_decided_once_and_rejecting_needs_a_reason() {
     let (state, body) = worker_setup(&dir).await;
     let job = run_task(&state, body).await;
 
-    assert!(review_job(&state, &job.id, false, None).is_err());
-    assert!(review_job(&state, &job.id, false, Some("  ")).is_err());
-    review_job(&state, &job.id, false, Some("the command failed")).unwrap();
-    assert!(review_job(&state, &job.id, true, None).is_err(), "already rejected");
+    let key = state.store.review_key(&job.id).unwrap().unwrap();
+    assert!(review_job(&state, &job.id, &key, false, None).is_err());
+    assert!(review_job(&state, &job.id, &key, false, Some("  ")).is_err());
+    review_job(&state, &job.id, &key, false, Some("the command failed")).unwrap();
+    assert!(review_job(&state, &job.id, &key, true, None).is_err(), "already rejected");
 
     // Another attempt opens a fresh round, with evidence from that run only.
     continue_job(&state, &job.id, "fix it").await.unwrap();
@@ -756,9 +841,27 @@ async fn a_review_is_decided_once_and_rejecting_needs_a_reason() {
     assert!(rounds[1].report.files.is_empty(), "nothing new was written");
     assert_eq!(rounds[1].report.commands.len(), 1);
 
-    review_job(&state, &job.id, true, None).unwrap();
+    review_job(&state, &job.id, &key, true, None).unwrap();
     let job = state.store.get_job(&job.id).unwrap().unwrap();
     assert_eq!(job.review.as_deref(), Some("accepted"));
+}
+
+#[tokio::test]
+async fn a_review_needs_the_key_its_creator_got() {
+    use subagent_gateway::error::AppError;
+    use subagent_gateway::jobs::review_job;
+    let dir = TempDir::new().unwrap();
+    let (state, body) = worker_setup(&dir).await;
+    let job = run_task(&state, body).await;
+    let other = run_task(&state, request("another job")).await;
+    let other_key = state.store.review_key(&other.id).unwrap().unwrap();
+
+    for key in ["", "guess", other_key.as_str()] {
+        let result = review_job(&state, &job.id, key, true, None);
+        assert!(matches!(result, Err(AppError::Forbidden(_))), "{key:?}");
+    }
+    let job = state.store.get_job(&job.id).unwrap().unwrap();
+    assert_eq!(job.review.as_deref(), Some("pending"));
 }
 
 #[tokio::test]
@@ -790,21 +893,38 @@ async fn the_cli_shows_the_review_and_records_the_verdict() {
     // stdout is the answer alone; harnesses capture it.
     assert_eq!(stdout, "All done, tests pass!");
     assert!(stderr.contains("created   new.txt"), "{stderr}");
+    assert!(stderr.contains("      +changed"), "{stderr}");
     assert!(stderr.contains("[exit 3] echo broken && exit 3"), "{stderr}");
+    assert!(stderr.contains("! command still fails (exit 3)"), "{stderr}");
     assert!(stderr.contains("NOT ACCEPTED YET"), "{stderr}");
 
     let id = state.store.list_jobs(None, 1).unwrap()[0].id.clone();
-    let (ok, stdout, stderr) = subagent(&["reject", &id, "exit 3 is a failure", "--retry"]).await;
+    let key = state.store.review_key(&id).unwrap().unwrap();
+    assert!(stderr.contains(&format!("review key {key}")), "{stderr}");
+    assert!(stderr.contains(&format!("subagent accept {id} --key {key}")), "{stderr}");
+
+    // Nothing a subagent can read shows the key.
+    for path in [format!("/jobs/{id}"), "/jobs".into(), format!("/jobs/{id}/review")] {
+        let text = reqwest::get(format!("{url}{path}")).await.unwrap().text().await.unwrap();
+        assert!(!text.contains(&key), "{path} leaks the key");
+    }
+    let (_, _, stderr) = subagent(&["review", &id]).await;
+    assert!(!stderr.contains(&key) && stderr.contains("--key <REVIEW KEY>"), "{stderr}");
+    let (ok, _, stderr) = subagent(&["accept", &id, "--key", "guess"]).await;
+    assert!(!ok && stderr.contains("HTTP 403"), "{stderr}");
+
+    let (ok, stdout, stderr) =
+        subagent(&["reject", &id, "exit 3 is a failure", "--retry", "--key", &key]).await;
     assert!(ok, "{stderr}");
     assert_eq!(stdout, "All done, tests pass!");
     assert!(stderr.contains("reviewer note: exit 3 is a failure"), "{stderr}");
     assert!(stderr.contains("NOT ACCEPTED YET"), "{stderr}");
 
-    let (ok, _, stderr) = subagent(&["accept", &id]).await;
+    let (ok, _, stderr) = subagent(&["accept", &id, "--key", &key]).await;
     assert!(ok, "{stderr}");
     let (_, _, stderr) = subagent(&["review", &id]).await;
     assert!(stderr.contains("review: accepted"), "{stderr}");
-    let (ok, _, stderr) = subagent(&["accept", &id]).await;
+    let (ok, _, stderr) = subagent(&["accept", &id, "--key", &key]).await;
     assert!(!ok && stderr.contains("already accepted"), "{stderr}");
 }
 

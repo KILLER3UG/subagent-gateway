@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::hash::Hasher;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use similar::TextDiff;
 use walkdir::WalkDir;
 
 use crate::messages::Message;
@@ -19,6 +21,15 @@ use crate::messages::Message;
 const SKIPPED_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "__pycache__"];
 const MAX_FILES: usize = 50_000;
 const MAX_COMMAND_OUTPUT: usize = 2_000;
+
+// Diffs need the old text, so a snapshot keeps file contents in memory.
+/// Bytes: larger files are fingerprinted but get no diff.
+const MAX_TEXT_FILE: usize = 256 * 1024;
+/// Bytes: all the text one snapshot may hold.
+const MAX_SNAPSHOT_TEXT: usize = 32 * 1024 * 1024;
+/// Characters: longer diffs are cut, so a report stays readable.
+const MAX_FILE_DIFF: usize = 8_000;
+const MAX_REPORT_DIFF: usize = 40_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +43,12 @@ pub enum ChangeKind {
 pub struct FileChange {
     pub path: String,
     pub change: ChangeKind,
+    /// Changed lines in unified diff format: `-` is the old line, `+` the new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<String>,
+    /// Why there is no diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_diff: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,18 +81,50 @@ pub struct Report {
 
 /// What the main agent should look at before accepting, one line each.
 /// Computed on read, so changing this policy also applies to stored reports.
-pub fn concerns(_report: &Report) -> Vec<String> {
-    // TODO(human): return a warning for each red flag in the report.
-    Vec::new()
+/// `later` holds the reports of the same job's later runs, if any.
+pub fn concerns(report: &Report, later: &[&Report]) -> Vec<String> {
+    // THE RULE: only a command's LAST run counts. Fail then pass is fine; pass
+    // then fail is flagged. A run in a later report counts as the last one.
+    //
+    // To change it:
+    // - what counts as a failure: `passed` below (no exit code, such as a
+    //   timeout, is a failure today);
+    // - what counts as the same command: `same` below (today the exact text and
+    //   folder, so `cargo test` and `cargo test -q` are different commands).
+    let passed = |run: &CommandRun| run.exit_code == Some(0);
+    let same = |a: &CommandRun, b: &CommandRun| {
+        a.command.trim() == b.command.trim() && a.cwd == b.cwd
+    };
+
+    let mut warnings = Vec::new();
+    for (index, run) in report.commands.iter().enumerate() {
+        let mut reruns = report.commands[index + 1..]
+            .iter()
+            .chain(later.iter().flat_map(|report| &report.commands));
+        if passed(run) || reruns.any(|rerun| same(run, rerun)) {
+            continue;
+        }
+        let result = run
+            .exit_code
+            .map_or("no exit code".to_string(), |code| format!("exit {code}"));
+        warnings.push(format!("command still fails ({result}): {}", run.command.trim()));
+    }
+    warnings
 }
 
 // ---------------------------------------------------------------------------
 // Workspace fingerprints
 // ---------------------------------------------------------------------------
 
+struct FileState {
+    hash: u64,
+    /// The contents, or why they were not kept.
+    text: Result<String, &'static str>,
+}
+
 #[derive(Default)]
 pub struct Snapshot {
-    files: BTreeMap<String, u64>,
+    files: BTreeMap<String, FileState>,
     skipped: Vec<String>,
     gaps: Vec<String>,
 }
@@ -84,6 +133,7 @@ pub struct Snapshot {
 pub fn snapshot(root: &Path, data_dir: &Path) -> Snapshot {
     let mut snap = Snapshot::default();
     let data_dir = data_dir.canonicalize().ok();
+    let mut text_left = MAX_SNAPSHOT_TEXT;
     let mut walk = WalkDir::new(root).min_depth(1).into_iter();
     while let Some(entry) = walk.next() {
         let entry = match entry {
@@ -110,8 +160,14 @@ pub fn snapshot(root: &Path, data_dir: &Path) -> Snapshot {
             break;
         }
         match fingerprint(path, entry.path_is_symlink()) {
-            Ok(hash) => {
-                snap.files.insert(name, hash);
+            Ok(mut state) => {
+                let size = state.text.as_ref().map_or(0, String::len);
+                if size > text_left {
+                    state.text = Err("workspace too large");
+                } else {
+                    text_left -= size;
+                }
+                snap.files.insert(name, state);
             }
             Err(error) => snap.gaps.push(format!("could not read {name}: {error}")),
         }
@@ -126,46 +182,119 @@ fn relative(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn fingerprint(path: &Path, symlink: bool) -> std::io::Result<u64> {
+fn fingerprint(path: &Path, symlink: bool) -> std::io::Result<FileState> {
     let mut hasher = DefaultHasher::new();
     if symlink {
         hasher.write(std::fs::read_link(path)?.to_string_lossy().as_bytes());
-        return Ok(hasher.finish());
+        return Ok(FileState {
+            hash: hasher.finish(),
+            text: Err("symbolic link"),
+        });
     }
     let mut file = std::fs::File::open(path)?;
     let mut buffer = [0u8; 16 * 1024];
+    let mut contents = if may_hold_secrets(path) {
+        Err("may hold secrets")
+    } else {
+        Ok(Vec::new())
+    };
     loop {
         let read = file.read(&mut buffer)?;
         if read == 0 {
-            return Ok(hasher.finish());
+            break;
         }
         hasher.write(&buffer[..read]);
+        if let Ok(bytes) = &mut contents {
+            if bytes.len() + read > MAX_TEXT_FILE {
+                contents = Err("file too large");
+            } else {
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+        }
     }
+    let text = contents.and_then(|bytes| match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => Ok(text),
+        _ => Err("not a text file"),
+    });
+    Ok(FileState {
+        hash: hasher.finish(),
+        text,
+    })
+}
+
+/// Reports are stored and sent to the main agent, so keys must stay out of them.
+fn may_hold_secrets(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    name == ".env"
+        || (name.starts_with(".env.") && name != ".env.example")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
 }
 
 fn diff(before: &Snapshot, after: &Snapshot) -> Vec<FileChange> {
+    let mut paths: Vec<&String> = before.files.keys().chain(after.files.keys()).collect();
+    paths.sort();
+    paths.dedup();
+
     let mut changes = Vec::new();
-    for (path, hash) in &after.files {
-        let change = match before.files.get(path) {
-            None => ChangeKind::Created,
-            Some(old) if old != hash => ChangeKind::Modified,
-            Some(_) => continue,
+    let mut diff_left = MAX_REPORT_DIFF;
+    for path in paths {
+        let (old, new) = (before.files.get(path), after.files.get(path));
+        let change = match (old, new) {
+            (None, _) => ChangeKind::Created,
+            (_, None) => ChangeKind::Deleted,
+            (Some(old), Some(new)) if old.hash != new.hash => ChangeKind::Modified,
+            _ => continue,
+        };
+        let (diff, no_diff) = match line_diff(old, new, diff_left) {
+            Ok(diff) => {
+                diff_left = diff_left.saturating_sub(diff.chars().count());
+                (Some(diff), None)
+            }
+            Err(reason) => (None, Some(reason.to_string())),
         };
         changes.push(FileChange {
             path: path.clone(),
             change,
+            diff,
+            no_diff,
         });
     }
-    for path in before.files.keys() {
-        if !after.files.contains_key(path) {
-            changes.push(FileChange {
-                path: path.clone(),
-                change: ChangeKind::Deleted,
-            });
-        }
-    }
-    changes.sort_by(|a, b| a.path.cmp(&b.path));
     changes
+}
+
+/// The changed lines between two versions of a file, or why they can't be shown.
+/// A missing version is a file being created or deleted.
+fn line_diff(
+    old: Option<&FileState>,
+    new: Option<&FileState>,
+    budget: usize,
+) -> Result<String, &'static str> {
+    let text = |state: Option<&'_ FileState>| match state {
+        None => Ok(String::new()),
+        Some(state) => state.text.clone(),
+    };
+    let (old, new) = (text(old)?, text(new)?);
+    if budget == 0 {
+        return Err("report already has too many changes");
+    }
+    // The timeout makes a huge rewrite fall back to a rougher diff.
+    let diff = TextDiff::configure()
+        .timeout(Duration::from_millis(200))
+        .diff_lines(&old, &new)
+        .unified_diff()
+        .context_radius(3)
+        .to_string();
+    let max = budget.min(MAX_FILE_DIFF);
+    if diff.chars().count() <= max {
+        return Ok(diff);
+    }
+    let start: String = diff.chars().take(max).collect();
+    Ok(format!("{start}\n...[diff truncated]"))
 }
 
 // ---------------------------------------------------------------------------

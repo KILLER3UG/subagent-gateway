@@ -123,10 +123,10 @@ impl ProtocolAdapter for Anthropic {
             );
         }
         let mut headers = vec![("anthropic-version", ANTHROPIC_VERSION.to_string())];
-        if let Some(key) = api_key(provider) {
+        if let Some(key) = api_key(provider)? {
             headers.push(("x-api-key", key));
         }
-        let data = post_json(&url, &headers, &body, provider.timeout_s).await?;
+        let data = post_json(&url, &headers, &body, provider.timeout()).await?;
 
         let mut text = String::new();
         let mut tool_calls = Vec::new();

@@ -5,12 +5,25 @@ use serde_json::{json, Value};
 
 use crate::dto::{ProviderIn, ProviderOut};
 use crate::error::{AppError, AppResult};
+use crate::providers::adapters::{api_key, key_source};
 use crate::providers::detect::{detect_protocol, discover_models};
 use crate::providers::Provider;
 use crate::state::AppState;
 
 fn provider_out(provider: &Provider) -> ProviderOut {
+    let api_key_source = key_source(provider);
+    let api_key_warning = match (api_key_source.as_deref(), api_key(provider)) {
+        (_, Err(error)) => Some(error.to_string()),
+        (Some("file"), _) => Some(
+            "the API key is stored in plain text in providers.json; set it in an environment \
+             variable and re-register the provider with \"api_key_env\": \"VAR_NAME\""
+                .to_string(),
+        ),
+        _ => None,
+    };
     ProviderOut {
+        api_key_source,
+        api_key_warning,
         name: provider.name.clone(),
         base_url: provider.base_url.clone(),
         protocol: provider.protocol.clone(),
@@ -74,9 +87,18 @@ pub async fn upsert(
             .base_url
             .or_else(|| existing.as_ref().map(|p| p.base_url.clone()))
             .unwrap_or_default(),
-        api_key: body
-            .api_key
-            .or_else(|| existing.as_ref().and_then(|p| p.api_key.clone())),
+        // A new env reference replaces a stored key, so the plain-text copy is dropped.
+        api_key: match (&body.api_key, &body.api_key_env) {
+            (Some(key), _) => Some(key.clone()).filter(|key| !key.is_empty()),
+            (None, Some(_)) => None,
+            (None, None) => existing.as_ref().and_then(|p| p.api_key.clone()),
+        },
+        api_key_env: match body.api_key_env {
+            Some(name) => Some(name.trim().trim_start_matches('$').to_string())
+                .filter(|name| !name.is_empty()),
+            None if body.api_key.is_some() => None,
+            None => existing.as_ref().and_then(|p| p.api_key_env.clone()),
+        },
         protocol: body
             .protocol
             .or_else(|| existing.as_ref().map(|p| p.protocol.clone()))
@@ -90,8 +112,7 @@ pub async fn upsert(
             .or_else(|| existing.as_ref().and_then(|p| p.default_model.clone())),
         timeout_s: body
             .timeout_s
-            .or_else(|| existing.as_ref().map(|p| p.timeout_s))
-            .unwrap_or(120.0),
+            .or_else(|| existing.as_ref().and_then(|p| p.timeout_s)),
         detected_protocol: existing.as_ref().and_then(|p| p.detected_protocol.clone()),
         command: body
             .command

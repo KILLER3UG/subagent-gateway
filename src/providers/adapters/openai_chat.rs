@@ -87,10 +87,10 @@ impl ProtocolAdapter for OpenAiChat {
             );
         }
         let mut headers = Vec::new();
-        if let Some(key) = api_key(provider) {
+        if let Some(key) = api_key(provider)? {
             headers.push(("Authorization", format!("Bearer {key}")));
         }
-        let data = post_json(&url, &headers, &body, provider.timeout_s).await?;
+        let data = post_json(&url, &headers, &body, provider.timeout()).await?;
 
         let message = data
             .get("choices")

@@ -8,7 +8,7 @@ use super::{Provider, PROTOCOL_AUTO, PROTOCOL_CLI};
 
 fn headers(provider: &Provider) -> Vec<(&'static str, String)> {
     let mut headers = Vec::new();
-    if let Some(key) = api_key(provider) {
+    if let Some(key) = api_key(provider).ok().flatten() {
         // Send every auth style: each server ignores the headers it does not use.
         headers.push(("Authorization", format!("Bearer {key}")));
         headers.push(("x-api-key", key.clone()));

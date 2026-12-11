@@ -29,6 +29,7 @@ pub fn router(state: AppState) -> Router {
             get(jobs::get_review).post(jobs::decide_review),
         )
         .route("/jobs/{id}/events", get(sse::job_events))
+        .route("/reviews", get(jobs::list_reviews))
         .route("/events", get(sse::all_events))
         .route("/health", get(health))
         .layer(middleware::from_fn_with_state(state.clone(), auth))

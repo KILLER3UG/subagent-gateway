@@ -39,10 +39,29 @@ pub enum ChangeKind {
     Deleted,
 }
 
+/// Who made a change, as far as the gateway can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// The subagent's file tools wrote it, and it is still as they left it.
+    Subagent,
+    /// The subagent wrote it, then it changed again: the diff mixes in
+    /// someone else's edit.
+    ChangedAfter,
+    /// Not written by the file tools, but the run also ran commands (or is a
+    /// CLI agent) that could have: it may be the job's or someone else's.
+    #[default]
+    Unverified,
+    /// The run could not have made it: changed outside the job.
+    Outside,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChange {
     pub path: String,
     pub change: ChangeKind,
+    #[serde(default)]
+    pub source: Source,
     /// Changed lines in unified diff format: `-` is the old line, `+` the new.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
@@ -65,7 +84,11 @@ pub struct CommandRun {
 pub struct Report {
     /// How the run ended: done, failed or cancelled.
     pub outcome: String,
+    /// What the run changed (or may have changed).
     pub files: Vec<FileChange>,
+    /// Changed during the run by someone else; not the job's work.
+    #[serde(default)]
+    pub outside_changes: Vec<FileChange>,
     /// Reasons the file list may be incomplete; empty when it is complete.
     pub file_gaps: Vec<String>,
     /// Directories that exist but were not checked for changes.
@@ -109,7 +132,63 @@ pub fn concerns(report: &Report, later: &[&Report]) -> Vec<String> {
             .map_or("no exit code".to_string(), |code| format!("exit {code}"));
         warnings.push(format!("command still fails ({result}): {}", run.command.trim()));
     }
+
+    for file in &report.files {
+        if file.source == Source::ChangedAfter {
+            warnings.push(format!(
+                "{} changed again after the subagent last wrote it: its diff includes edits \
+                 from outside this job",
+                file.path
+            ));
+        }
+    }
+    for path in stray_files(report) {
+        warnings.push(format!(
+            "stray file left behind: {path} (delete it, unless the task asked for it)"
+        ));
+    }
+    if !report.outside_changes.is_empty() {
+        let paths: Vec<&str> = report
+            .outside_changes
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect();
+        warnings.push(format!(
+            "{} file(s) changed outside this job while it ran (not counted as its work): {}",
+            paths.len(),
+            paths.join(", ")
+        ));
+    }
     warnings
+}
+
+/// Files the run created that look like leftovers: scratch notes, backups,
+/// temp files. Computed on read, like `concerns`.
+pub fn stray_files(report: &Report) -> Vec<&str> {
+    report
+        .files
+        .iter()
+        .filter(|file| file.change == ChangeKind::Created && file.source != Source::Outside)
+        .map(|file| file.path.as_str())
+        .filter(|path| looks_stray(path))
+        .collect()
+}
+
+/// A created file whose name says it was never meant to stay.
+fn looks_stray(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    let stem = name.trim_start_matches('.');
+    let stem = stem.split('.').next().unwrap_or(stem);
+    let words: Vec<&str> = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    const WORDS: &[&str] = &["scratch", "scratchpad", "tmp", "temp", "wip", "junk"];
+    const SUFFIXES: &[&str] = &[".tmp", ".temp", ".bak", ".orig", ".rej", ".swp", ".old", "~"];
+    words.iter().any(|word| WORDS.contains(word))
+        || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || (words.first() == Some(&"note") || words.last() == Some(&"note"))
+            && name.ends_with(".txt")
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +254,16 @@ pub fn snapshot(root: &Path, data_dir: &Path) -> Snapshot {
     snap
 }
 
+/// The fingerprint `snapshot` would record for this file.
+pub fn file_hash(path: &Path) -> std::io::Result<u64> {
+    fingerprint(path, false).map(|state| state.hash)
+}
+
+/// A path as reports show it: relative to the workspace, with `/`.
+pub fn relative_path(root: &Path, path: &Path) -> String {
+    relative(root, path)
+}
+
 fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -235,7 +324,26 @@ fn may_hold_secrets(path: &Path) -> bool {
         || name.ends_with(".key")
 }
 
-fn diff(before: &Snapshot, after: &Snapshot) -> Vec<FileChange> {
+/// What a run's own tools did, to tell its changes from anyone else's.
+struct Attribution<'a> {
+    /// Path -> fingerprint right after the job's file tools last wrote it.
+    written: &'a BTreeMap<String, u64>,
+    /// The run had another way to change files: commands, or a CLI agent.
+    other_writers: bool,
+}
+
+impl Attribution<'_> {
+    fn source(&self, path: &str, now: Option<&FileState>) -> Source {
+        match self.written.get(path) {
+            Some(hash) if now.map(|state| state.hash) == Some(*hash) => Source::Subagent,
+            Some(_) => Source::ChangedAfter,
+            None if self.other_writers => Source::Unverified,
+            None => Source::Outside,
+        }
+    }
+}
+
+fn diff(before: &Snapshot, after: &Snapshot, who: &Attribution<'_>) -> Vec<FileChange> {
     let mut paths: Vec<&String> = before.files.keys().chain(after.files.keys()).collect();
     paths.sort();
     paths.dedup();
@@ -260,6 +368,7 @@ fn diff(before: &Snapshot, after: &Snapshot) -> Vec<FileChange> {
         changes.push(FileChange {
             path: path.clone(),
             change,
+            source: who.source(path, new),
             diff,
             no_diff,
         });
@@ -353,6 +462,8 @@ pub struct RunEvidence<'a> {
     pub messages: &'a [Message],
     pub commands_visible: bool,
     pub shared_workspace: bool,
+    /// From the job's `WriteLog`: what its file tools wrote.
+    pub written: &'a BTreeMap<String, u64>,
 }
 
 pub fn build_report(run: RunEvidence<'_>) -> Report {
@@ -362,12 +473,21 @@ pub fn build_report(run: RunEvidence<'_>) -> Report {
         all.dedup();
         all
     };
+    let commands = commands(run.messages);
+    let who = Attribution {
+        written: run.written,
+        other_writers: !run.commands_visible || !commands.is_empty(),
+    };
+    let (outside_changes, files) = diff(run.before, run.after, &who)
+        .into_iter()
+        .partition(|file| file.source == Source::Outside);
     Report {
         outcome: run.outcome.to_string(),
-        files: diff(run.before, run.after),
+        files,
+        outside_changes,
         file_gaps: union(&run.before.gaps, &run.after.gaps),
         skipped_dirs: union(&run.before.skipped, &run.after.skipped),
-        commands: commands(run.messages),
+        commands,
         commands_visible: run.commands_visible,
         final_answer: has_final_answer(run.messages),
         shared_workspace: run.shared_workspace,

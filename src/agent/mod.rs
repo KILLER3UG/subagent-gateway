@@ -2,6 +2,7 @@
 pub mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -10,6 +11,48 @@ use crate::providers::adapters::adapter_for;
 use crate::providers::Provider;
 
 use tools::ToolBox;
+
+/// How to handle transient provider failures.
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    /// Extra attempts after the first.
+    pub retries: u32,
+    /// Wait before the first retry; doubles each time, capped at `MAX_BACKOFF`.
+    pub backoff: Duration,
+}
+
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+impl RetryPolicy {
+    pub fn none() -> Self {
+        Self {
+            retries: 0,
+            backoff: Duration::ZERO,
+        }
+    }
+
+    /// Wait before retry number `attempt` (1-based), unless the provider named one.
+    pub fn delay(&self, attempt: u32, asked: Option<Duration>) -> Duration {
+        asked
+            .unwrap_or_else(|| self.backoff.saturating_mul(1 << (attempt - 1).min(16)))
+            .min(MAX_BACKOFF)
+    }
+}
+
+/// Sleep for `delay`, waking early on cancel. Returns false when cancelled.
+async fn pause(delay: Duration, cancel: &AtomicBool) -> bool {
+    let step = Duration::from_millis(100);
+    let mut left = delay;
+    while !left.is_zero() {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let nap = left.min(step);
+        tokio::time::sleep(nap).await;
+        left -= nap;
+    }
+    !cancel.load(Ordering::Relaxed)
+}
 
 pub struct RunResult {
     pub output: String,
@@ -26,6 +69,7 @@ pub async fn run_subagent<F, G>(
     tools: &ToolBox,
     workspace: &std::path::Path,
     max_turns: u32,
+    retry: &RetryPolicy,
     cancel: &AtomicBool,
     mut emit: F,
     mut persist: G,
@@ -59,15 +103,43 @@ where
             serde_json::json!({ "turn": turn, "protocol": adapter.name() }),
         );
 
-        let reply = match adapter.complete(provider, model, &messages, &specs, workspace).await {
-            Ok(reply) => reply,
-            Err(error) => {
+        let mut attempt = 0;
+        let reply = loop {
+            let error = match adapter.complete(provider, model, &messages, &specs, workspace).await {
+                Ok(reply) => break reply,
+                Err(error) => error,
+            };
+            if !error.retryable || attempt >= retry.retries {
+                let mut message = error.to_string();
+                if attempt > 0 {
+                    message.push_str(&format!(" (gave up after {} attempts)", attempt + 1));
+                }
                 return RunResult {
                     output: last_text,
-                    error: Some(error.to_string()),
+                    error: Some(message),
                     usage,
                     turns: turn,
-                }
+                };
+            }
+            attempt += 1;
+            let delay = retry.delay(attempt, error.retry_after);
+            emit(
+                "retry",
+                serde_json::json!({
+                    "turn": turn,
+                    "attempt": attempt,
+                    "of": retry.retries,
+                    "delay_s": delay.as_secs_f64(),
+                    "error": error.to_string(),
+                }),
+            );
+            if !pause(delay, cancel).await {
+                return RunResult {
+                    output: last_text,
+                    error: Some("cancelled".into()),
+                    usage,
+                    turns: turn,
+                };
             }
         };
 

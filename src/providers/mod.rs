@@ -19,25 +19,34 @@ fn default_protocol() -> String {
     PROTOCOL_AUTO.to_string()
 }
 
-fn default_timeout() -> f64 {
-    120.0
-}
+/// Seconds per model reply when neither the job, the provider nor
+/// SUBAGENT_PROVIDER_TIMEOUT says otherwise.
+pub const DEFAULT_TIMEOUT_S: f64 = 300.0;
+
+/// Provider files written before the timeout became configurable stored the
+/// old default on every provider, chosen or not.
+const LEGACY_DEFAULT_TIMEOUT_S: f64 = 120.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub name: String,
     #[serde(default)]
     pub base_url: String,
+    /// The key itself, or a `$ENV_VAR` reference to it. Prefer `api_key_env`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Name of the environment variable that holds the key: keeps it out of this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
     #[serde(default = "default_protocol")]
     pub protocol: String,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
-    #[serde(default = "default_timeout")]
-    pub timeout_s: f64,
+    /// Seconds per model reply; unset means the gateway default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +63,11 @@ impl Provider {
         self.detected_protocol
             .clone()
             .unwrap_or_else(|| PROTOCOL_AUTO.to_string())
+    }
+
+    /// Seconds to wait for one reply. Jobs set `timeout_s` before running.
+    pub fn timeout(&self) -> f64 {
+        self.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S)
     }
 }
 
@@ -75,6 +89,29 @@ impl ProviderRegistry {
             .and_then(|text| serde_json::from_str::<ProviderFile>(&text).ok())
             .map(|file| file.providers)
             .unwrap_or_default();
+        let providers: Vec<Provider> = providers
+            .into_iter()
+            .map(|mut provider| {
+                if provider.timeout_s == Some(LEGACY_DEFAULT_TIMEOUT_S) {
+                    tracing::info!(
+                        "provider {}: timeout_s 120 was the old default, using the gateway's \
+                         (SUBAGENT_PROVIDER_TIMEOUT); set another value to override it",
+                        provider.name
+                    );
+                    provider.timeout_s = None;
+                }
+                if adapters::key_source(&provider).as_deref() == Some("file") {
+                    tracing::warn!(
+                        "provider {}: its API key is stored in plain text in {}. Move it to an \
+                         environment variable and register the provider with \
+                         \"api_key_env\": \"VAR_NAME\"",
+                        provider.name,
+                        path.display()
+                    );
+                }
+                provider
+            })
+            .collect();
         let map = providers
             .into_iter()
             .map(|provider| (provider.name.clone(), provider))

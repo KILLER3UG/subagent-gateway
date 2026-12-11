@@ -2,15 +2,18 @@
 //! speaks all four wire protocols.
 use std::time::{Duration, Instant};
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use axum::extract::Path;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use subagent_gateway::agent::tools::{build_tools, execute, select_tools, ToolContext};
+use subagent_gateway::agent::tools::{build_tools, execute, select_tools, ToolContext, WriteLog};
 use subagent_gateway::config::Settings;
 use subagent_gateway::dto::JobRequest;
 use subagent_gateway::providers::detect::detect_protocol;
@@ -30,9 +33,111 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
-async fn chat_handler(Json(body): Json<Value>) -> Response {
+/// Calls per key, for models that behave differently on each attempt.
+fn bump(key: &str) -> usize {
+    static CALLS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+    let mut calls = CALLS.lock().unwrap();
+    let count = calls.get_or_insert_with(HashMap::new).entry(key.to_string()).or_default();
+    *count += 1;
+    *count
+}
+
+fn answer(text: &str) -> Response {
+    Json(json!({
+        "choices": [{ "index": 0, "message": { "role": "assistant", "content": text }, "finish_reason": "stop" }]
+    }))
+    .into_response()
+}
+
+fn tool_calls(calls: Vec<(&str, Value)>) -> Response {
+    let calls: Vec<Value> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| {
+            json!({ "id": format!("c{index}"), "type": "function",
+                    "function": { "name": name, "arguments": arguments.to_string() } })
+        })
+        .collect();
+    Json(json!({
+        "choices": [{ "index": 0, "finish_reason": "tool_calls",
+                      "message": { "role": "assistant", "content": null, "tool_calls": calls } }]
+    }))
+    .into_response()
+}
+
+async fn chat_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let model = body["model"].as_str().unwrap_or("").to_string();
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    let first_user = messages
+        .iter()
+        .find(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let tool_outputs: Vec<String> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap_or("").to_string())
+        .collect();
+    match model.as_str() {
+        // Answers after 3s: longer than the timeout the tests set.
+        "slow" => {
+            bump(&format!("slow:{first_user}"));
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            return answer("too late");
+        }
+        // Fails twice per task with a transient error, then answers.
+        "flaky" => {
+            if bump(&format!("flaky:{first_user}")) <= 2 {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("retry-after", "0")],
+                    "overloaded",
+                )
+                    .into_response();
+            }
+            return answer("finally");
+        }
+        "bad-request" => {
+            bump(&format!("bad:{first_user}"));
+            return (StatusCode::BAD_REQUEST, "no such parameter").into_response();
+        }
+        "whoami" => {
+            let auth = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("none");
+            return answer(auth);
+        }
+        // Writes its file and a scratch note, then takes a while to answer:
+        // long enough for the test to edit the workspace meanwhile.
+        "slow-writer" => {
+            if tool_outputs.is_empty() {
+                return tool_calls(vec![
+                    ("write_file", json!({ "path": "mine.txt", "content": "by the subagent" })),
+                    ("write_file", json!({ "path": ".scratch_edit_note.txt", "content": "todo" })),
+                ]);
+            }
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            return answer("wrote mine.txt");
+        }
+        // Writes shared.txt, then holds on to it for a while.
+        "holder" => {
+            if tool_outputs.is_empty() {
+                return tool_calls(vec![("write_file", json!({ "path": "shared.txt", "content": "A" }))]);
+            }
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            return answer("held");
+        }
+        // Tries to edit shared.txt and reports what the tool said.
+        "taker" => {
+            if tool_outputs.is_empty() {
+                return tool_calls(vec![("write_file", json!({ "path": "shared.txt", "content": "B" }))]);
+            }
+            return answer(&format!("tool said: {}", tool_outputs[0]));
+        }
+        _ => {}
+    }
     if model == "boom" {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -311,6 +416,7 @@ fn make_state(dir: &std::path::Path) -> AppState {
     settings.max_parallel = 2;
     settings.allow_shell = false;
     settings.default_max_turns = 4;
+    settings.retry_backoff_ms = 10;
     AppState::new(settings).unwrap()
 }
 
@@ -319,10 +425,11 @@ fn add_provider(state: &AppState, name: &str, base_url: &str, protocol: &str, mo
         name: name.to_string(),
         base_url: base_url.to_string(),
         api_key: None,
+        api_key_env: None,
         protocol: protocol.to_string(),
         models: models.iter().map(|model| model.to_string()).collect(),
         default_model: models.first().map(|model| model.to_string()),
-        timeout_s: 30.0,
+        timeout_s: Some(30.0),
         detected_protocol: None,
         command: None,
         max_tokens: None,
@@ -341,6 +448,7 @@ fn request(task: &str) -> JobRequest {
         tools: None,
         max_turns: Some(4),
         label: None,
+        timeout_s: None,
     }
 }
 
@@ -535,6 +643,7 @@ async fn file_tools_reject_paths_outside_the_workspace() {
         workspace: workspace.clone(),
         allow_shell: false,
         shell_timeout_s: 5,
+        writes: WriteLog::default(),
     });
     let result = execute(&tools, "read_file", json!({ "path": "../secret.txt" })).await;
     assert!(result.starts_with("error:"), "got: {result}");
@@ -551,6 +660,7 @@ async fn shell_is_absent_unless_enabled() {
         workspace: dir.path().to_path_buf(),
         allow_shell: false,
         shell_timeout_s: 5,
+        writes: WriteLog::default(),
     };
     let tools = build_tools(&ctx);
     assert!(!tools.contains_key("run_command"));
@@ -560,6 +670,7 @@ async fn shell_is_absent_unless_enabled() {
         workspace: dir.path().to_path_buf(),
         allow_shell: true,
         shell_timeout_s: 5,
+        writes: WriteLog::default(),
     };
     let tools = build_tools(&ctx);
     assert!(tools.contains_key("run_command"));
@@ -580,10 +691,11 @@ async fn runs_a_cli_agent_provider() {
         name: "cli".into(),
         base_url: String::new(),
         api_key: None,
+        api_key_env: None,
         protocol: "cli".into(),
         models: Vec::new(),
         default_model: None,
-        timeout_s: 30.0,
+        timeout_s: Some(30.0),
         detected_protocol: None,
         command: Some(vec![
             python.into(),
@@ -610,6 +722,7 @@ async fn run_command_runs_inside_the_workspace() {
         workspace: dir.path().canonicalize().unwrap(),
         allow_shell: true,
         shell_timeout_s: 10,
+        writes: WriteLog::default(),
     });
     let result = execute(&tools, "run_command", json!({ "command": "echo hi> made-here.txt" })).await;
     assert!(dir.path().join("made-here.txt").exists(), "got: {result}");
@@ -658,6 +771,7 @@ async fn worker_setup(dir: &TempDir) -> (AppState, JobRequest) {
     settings.data_dir = dir.path().join("data");
     settings.gateway_token = None;
     settings.allow_shell = true;
+    settings.retry_backoff_ms = 10;
     let state = AppState::new(settings).unwrap();
     let url = start_fake(make_fake_app(true, false, false, false)).await;
     add_provider(&state, "fake", &format!("{url}/v1"), "openai_chat", &["worker"]);
@@ -723,10 +837,13 @@ async fn a_review_notices_deleted_files_and_unfinished_runs() {
         messages: &[],
         commands_visible: true,
         shared_workspace: false,
+        written: &Default::default(),
     });
+    // No file tool and no command of the run did it: someone else did.
+    assert!(report.files.is_empty());
     assert_eq!(
-        serde_json::to_value(&report.files).unwrap(),
-        json!([{ "path": "old.txt", "change": "deleted",
+        serde_json::to_value(&report.outside_changes).unwrap(),
+        json!([{ "path": "old.txt", "change": "deleted", "source": "outside",
                  "diff": "@@ -1 +0,0 @@\n-changed\n\\ No newline at end of file\n" }])
     );
 }
@@ -746,8 +863,9 @@ fn diffs_leave_out_secrets_binaries_and_huge_files() {
         before: &before,
         after: &after,
         messages: &[],
-        commands_visible: true,
+        commands_visible: false,
         shared_workspace: false,
+        written: &Default::default(),
     });
     let reasons: Vec<(&str, Option<&str>)> = report
         .files
@@ -778,6 +896,7 @@ fn only_a_commands_last_run_counts() {
     let report = |commands: Vec<CommandRun>| Report {
         outcome: "done".into(),
         files: Vec::new(),
+        outside_changes: Vec::new(),
         file_gaps: Vec::new(),
         skipped_dirs: Vec::new(),
         commands,
@@ -886,8 +1005,12 @@ async fn the_cli_shows_the_review_and_records_the_verdict() {
     };
 
     let workspace = body.workspace.unwrap();
+    // A long task travels in a file; it stays out of the subagent's workspace.
+    let task_file = dir.path().join("task.md");
+    std::fs::write(&task_file, "do the work").unwrap();
+    let task_file = task_file.to_string_lossy().to_string();
     let (ok, stdout, stderr) =
-        subagent(&["run", "--workspace", &workspace, "do the work"]).await;
+        subagent(&["run", "--workspace", &workspace, "--task-file", &task_file]).await;
     println!("{stderr}");
     assert!(ok, "{stderr}");
     // stdout is the answer alone; harnesses capture it.
@@ -900,8 +1023,10 @@ async fn the_cli_shows_the_review_and_records_the_verdict() {
 
     let id = state.store.list_jobs(None, 1).unwrap()[0].id.clone();
     let key = state.store.review_key(&id).unwrap().unwrap();
+    // Shown once, up front; the closing hint never repeats it.
+    assert_eq!(stderr.matches(&key).count(), 1, "{stderr}");
     assert!(stderr.contains(&format!("review key {key}")), "{stderr}");
-    assert!(stderr.contains(&format!("subagent accept {id} --key {key}")), "{stderr}");
+    assert!(stderr.contains(&format!("subagent accept {id} --key <REVIEW KEY>")), "{stderr}");
 
     // Nothing a subagent can read shows the key.
     for path in [format!("/jobs/{id}"), "/jobs".into(), format!("/jobs/{id}/review")] {
@@ -917,8 +1042,23 @@ async fn the_cli_shows_the_review_and_records_the_verdict() {
         subagent(&["reject", &id, "exit 3 is a failure", "--retry", "--key", &key]).await;
     assert!(ok, "{stderr}");
     assert_eq!(stdout, "All done, tests pass!");
+    assert!(!stderr.contains(&key), "reject --retry printed the key: {stderr}");
     assert!(stderr.contains("reviewer note: exit 3 is a failure"), "{stderr}");
     assert!(stderr.contains("NOT ACCEPTED YET"), "{stderr}");
+
+    // --detach starts the new attempt and returns; `wait` collects it.
+    let (ok, stdout, stderr) = subagent(&[
+        "reject", &id, "still exit 3", "--retry", "--detach", "--key", &key,
+    ])
+    .await;
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, id);
+    assert!(!stderr.contains(&key), "{stderr}");
+    let (ok, stdout, stderr) = subagent(&["wait", &id, "--timeout", "20"]).await;
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, "All done, tests pass!");
+    assert!(stderr.contains("reviewer note: still exit 3"), "{stderr}");
+    assert!(!stderr.contains(&key), "{stderr}");
 
     let (ok, _, stderr) = subagent(&["accept", &id, "--key", &key]).await;
     assert!(ok, "{stderr}");
@@ -944,4 +1084,343 @@ async fn a_cli_agents_commands_are_reported_as_unknown() {
     let report = &state.store.reviews(&job.id).unwrap()[0].report;
     assert!(!report.commands_visible);
     assert_eq!(report.files.len(), 1, "{:?}", report.files);
+}
+
+// ---------------------------------------------------------------------------
+// edit_file
+// ---------------------------------------------------------------------------
+
+async fn edit(dir: &TempDir, arguments: Value) -> String {
+    let tools = build_tools(&ToolContext {
+        workspace: dir.path().canonicalize().unwrap(),
+        allow_shell: false,
+        shell_timeout_s: 5,
+        writes: WriteLog::default(),
+    });
+    execute(&tools, "edit_file", arguments).await
+}
+
+#[tokio::test]
+async fn edit_file_replaces_exactly_one_match() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("lib.rs");
+    std::fs::write(&file, "fn a() {\n    1\n}\nfn b() {\n    1\n}\n").unwrap();
+
+    // Ambiguous: two matches, nothing written.
+    let result = edit(&dir, json!({ "path": "lib.rs", "old_string": "    1\n", "new_string": "    2\n" })).await;
+    assert!(result.contains("occurs 2 times"), "{result}");
+    // More context makes it unique.
+    let result = edit(
+        &dir,
+        json!({ "path": "lib.rs", "old_string": "fn b() {\n    1", "new_string": "fn b() {\n    2" }),
+    )
+    .await;
+    assert!(result.starts_with("edited lib.rs: 1 replacement"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "fn a() {\n    1\n}\nfn b() {\n    2\n}\n"
+    );
+    // Or replace_all says every match is meant.
+    let result = edit(
+        &dir,
+        json!({ "path": "lib.rs", "old_string": "fn ", "new_string": "pub fn ", "replace_all": true }),
+    )
+    .await;
+    assert!(result.contains("2 replacements"), "{result}");
+
+    // A miss points at where the first line does appear.
+    let result = edit(
+        &dir,
+        json!({ "path": "lib.rs", "old_string": "pub fn a() {\n    9", "new_string": "x" }),
+    )
+    .await;
+    assert!(result.contains("not found") && result.contains("line 1"), "{result}");
+    // Creating files is write_file's job; escaping the workspace is refused.
+    let result = edit(&dir, json!({ "path": "new.rs", "old_string": "a", "new_string": "b" })).await;
+    assert!(result.starts_with("error:"), "{result}");
+    let result = edit(&dir, json!({ "path": "../x.rs", "old_string": "a", "new_string": "b" })).await;
+    assert!(result.contains("escapes the workspace"), "{result}");
+}
+
+#[tokio::test]
+async fn edit_file_applies_several_edits_all_or_nothing_and_keeps_crlf() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("config.py");
+    std::fs::write(&file, "A = 1\r\nB = 2\r\nC = 3\r\n").unwrap();
+
+    let result = edit(
+        &dir,
+        json!({ "path": "config.py", "edits": [
+            { "old_string": "A = 1", "new_string": "A = 10" },
+            { "old_string": "Z = 0", "new_string": "Z = 1" },
+        ]}),
+    )
+    .await;
+    assert!(result.contains("edit 2 of 2") && result.contains("no edits were applied"), "{result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "A = 1\r\nB = 2\r\nC = 3\r\n");
+
+    // Models send "\n"; the file's "\r\n" line endings survive the edit.
+    let result = edit(
+        &dir,
+        json!({ "path": "config.py", "edits": [
+            { "old_string": "A = 1\nB = 2", "new_string": "A = 10\nB = 20\nB2 = 21" },
+            { "old_string": "C = 3", "new_string": "C = 30" },
+        ]}),
+    )
+    .await;
+    assert!(result.starts_with("edited"), "{result}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "A = 10\r\nB = 20\r\nB2 = 21\r\nC = 30\r\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Provider timeouts, retries and keys
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_timeout_says_what_happened_and_how_to_raise_it() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let url = start_fake(make_fake_app(true, false, false, false)).await;
+    add_provider(&state, "fake", &format!("{url}/v1"), "openai_chat", &["slow"]);
+
+    // The job's own timeout overrides the provider's 30s.
+    let task = "timeout-case";
+    let job = run_task(&state, JobRequest { timeout_s: Some(1.0), ..request(task) }).await;
+    assert_eq!(job.status, "failed");
+    let error = job.error.unwrap();
+    assert!(error.contains("within 1s (timed out)"), "{error}");
+    assert!(error.contains("--timeout"), "{error}");
+    assert!(!error.contains("error sending request"), "{error}");
+    // A timeout is not retried: the same request would time out again.
+    assert_eq!(bump(&format!("slow:{task}")), 2);
+}
+
+#[tokio::test]
+async fn transient_provider_failures_are_retried_with_backoff() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let url = start_fake(make_fake_app(true, false, false, false)).await;
+    add_provider(&state, "fake", &format!("{url}/v1"), "openai_chat", &["flaky", "bad-request"]);
+
+    let job = run_task(&state, request("flaky-ok")).await;
+    assert_eq!(job.status, "done", "{:?}", job.error);
+    assert_eq!(job.output.as_deref(), Some("finally"));
+    let retries: Vec<_> = state
+        .store
+        .events(&job.id, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "retry")
+        .collect();
+    assert_eq!(retries.len(), 2);
+    assert!(retries[0].payload["error"].as_str().unwrap().contains("HTTP 503"));
+
+    // A client error fails at once.
+    let job = run_task(&state, JobRequest { model: Some("bad-request".into()), ..request("bad-once") }).await;
+    assert_eq!(job.status, "failed");
+    assert!(job.error.unwrap().contains("HTTP 400"));
+    assert_eq!(bump("bad:bad-once"), 2, "a 400 must not be retried");
+
+    // Out of retries: the error says so.
+    let mut settings = Settings::from_env();
+    settings.data_dir = dir.path().join("strict");
+    settings.provider_retries = 1;
+    settings.retry_backoff_ms = 10;
+    let strict = AppState::new(settings).unwrap();
+    add_provider(&strict, "fake", &format!("{url}/v1"), "openai_chat", &["flaky"]);
+    let job = run_task(&strict, request("flaky-strict")).await;
+    assert_eq!(job.status, "failed");
+    assert!(job.error.unwrap().contains("gave up after 2 attempts"));
+}
+
+#[test]
+fn backoff_doubles_and_honours_retry_after() {
+    use subagent_gateway::agent::RetryPolicy;
+    let policy = RetryPolicy { retries: 5, backoff: Duration::from_secs(2) };
+    assert_eq!(policy.delay(1, None), Duration::from_secs(2));
+    assert_eq!(policy.delay(3, None), Duration::from_secs(8));
+    assert_eq!(policy.delay(9, None), Duration::from_secs(60), "capped");
+    assert_eq!(policy.delay(1, Some(Duration::from_secs(7))), Duration::from_secs(7));
+}
+
+#[tokio::test]
+async fn an_api_key_can_live_in_an_environment_variable() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let fake = start_fake(make_fake_app(true, false, false, false)).await;
+    let api = start_fake(subagent_gateway::api::router(state.clone())).await;
+    let http = reqwest::Client::new();
+    let register = |body: Value| {
+        let request = http.post(format!("{api}/providers")).json(&body);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+    let base = format!("{fake}/v1");
+
+    // A plain-text key works but is flagged.
+    let out = register(json!({ "name": "p", "base_url": base, "protocol": "openai_chat",
+                               "models": ["whoami"], "api_key": "sk-plain" })).await;
+    assert_eq!(out["api_key_source"], "file");
+    assert!(out["api_key_warning"].as_str().unwrap().contains("plain text"));
+    assert!(!out.to_string().contains("sk-plain"));
+
+    // Switching to an env reference drops the stored copy.
+    let var = "SUBAGENT_TEST_KEY_ENVREF";
+    let out = register(json!({ "name": "p", "api_key_env": var })).await;
+    assert_eq!(out["api_key_source"], format!("env:{var}"));
+    let saved = std::fs::read_to_string(dir.path().join("providers.json")).unwrap();
+    assert!(!saved.contains("sk-plain") && saved.contains(var), "{saved}");
+
+    // Unset: the job fails, naming the variable.
+    let job = run_task(&state, request("who")).await;
+    assert_eq!(job.status, "failed");
+    let error = job.error.unwrap();
+    assert!(error.contains(var) && error.contains("not set"), "{error}");
+
+    std::env::set_var(var, "sk-from-env");
+    let job = run_task(&state, request("who")).await;
+    assert_eq!(job.output.as_deref(), Some("Bearer sk-from-env"), "{:?}", job.error);
+}
+
+#[test]
+fn the_old_default_timeout_in_a_providers_file_no_longer_applies() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("providers.json");
+    std::fs::write(
+        &path,
+        r#"{"providers":[{"name":"a","base_url":"x","timeout_s":120.0},{"name":"b","base_url":"x","timeout_s":45.0}]}"#,
+    )
+    .unwrap();
+    let registry = subagent_gateway::providers::ProviderRegistry::load(path);
+    assert_eq!(registry.get("a").unwrap().timeout_s, None);
+    assert_eq!(registry.get("b").unwrap().timeout_s, Some(45.0));
+    assert_eq!(Settings::from_env().default_max_turns >= 50, std::env::var("SUBAGENT_MAX_TURNS").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Attribution, stray files and concurrent jobs
+// ---------------------------------------------------------------------------
+
+fn workspace_state(dir: &TempDir) -> (AppState, String) {
+    let workspace = dir.path().join("repo");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(workspace.join("theirs.txt"), "before").unwrap();
+    let state = make_state(&dir.path().join("data"));
+    (state, workspace.to_string_lossy().to_string())
+}
+
+#[tokio::test]
+async fn edits_made_outside_the_job_are_not_counted_as_its_work() {
+    let dir = TempDir::new().unwrap();
+    let (state, workspace) = workspace_state(&dir);
+    let url = start_fake(make_fake_app(true, false, false, false)).await;
+    add_provider(&state, "fake", &format!("{url}/v1"), "openai_chat", &["slow-writer"]);
+
+    let id = subagent_gateway::jobs::submit_job(
+        &state,
+        JobRequest { workspace: Some(workspace.clone()), ..request("write mine.txt") },
+        "test",
+    )
+    .await
+    .unwrap();
+    // Once the subagent has written its file, someone else edits the folder.
+    let mine = std::path::Path::new(&workspace).join("mine.txt");
+    let start = Instant::now();
+    while !mine.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    std::fs::write(std::path::Path::new(&workspace).join("theirs.txt"), "edited by a human").unwrap();
+    let job = wait_job(&state, &id).await;
+    assert_eq!(job.status, "done", "{:?}", job.error);
+
+    let report = &state.store.reviews(&id).unwrap()[0].report;
+    let files: Vec<(&str, Value)> = report
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), serde_json::to_value(file.source).unwrap()))
+        .collect();
+    assert_eq!(files, [(".scratch_edit_note.txt", json!("subagent")), ("mine.txt", json!("subagent"))]);
+    assert_eq!(report.outside_changes.len(), 1);
+    assert_eq!(report.outside_changes[0].path, "theirs.txt");
+    assert_eq!(
+        subagent_gateway::review::concerns(report, &[]),
+        [
+            "stray file left behind: .scratch_edit_note.txt (delete it, unless the task asked for it)",
+            "1 file(s) changed outside this job while it ran (not counted as its work): theirs.txt",
+        ]
+    );
+}
+
+#[test]
+fn a_file_changed_after_the_subagent_wrote_it_is_flagged() {
+    use std::collections::BTreeMap;
+    use subagent_gateway::review::{build_report, concerns, file_hash, snapshot, RunEvidence, Source};
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.txt"), "one").unwrap();
+    let before = snapshot(root, &root.join("data"));
+    std::fs::write(root.join("a.txt"), "two").unwrap();
+    let written = BTreeMap::from([("a.txt".to_string(), file_hash(&root.join("a.txt")).unwrap())]);
+    std::fs::write(root.join("a.txt"), "three").unwrap();
+    for name in ["notes.txt", "debug_tmp.log", "patch.rej", "template.html", "x.py.bak"] {
+        std::fs::write(root.join(name), "x").unwrap();
+    }
+    let after = snapshot(root, &root.join("data"));
+    let report = build_report(RunEvidence {
+        outcome: "done",
+        before: &before,
+        after: &after,
+        messages: &[],
+        commands_visible: false,
+        shared_workspace: false,
+        written: &written,
+    });
+    assert_eq!(report.files[0].source, Source::ChangedAfter);
+    let warnings = concerns(&report, &[]);
+    assert!(warnings[0].starts_with("a.txt changed again after the subagent"), "{warnings:?}");
+    let stray: Vec<&str> = subagent_gateway::review::stray_files(&report);
+    assert_eq!(stray, ["debug_tmp.log", "patch.rej", "x.py.bak"]);
+}
+
+#[tokio::test]
+async fn two_jobs_cannot_edit_one_file_at_once() {
+    let dir = TempDir::new().unwrap();
+    let (state, workspace) = workspace_state(&dir);
+    let url = start_fake(make_fake_app(true, false, false, false)).await;
+    add_provider(&state, "fake", &format!("{url}/v1"), "openai_chat", &["holder", "taker"]);
+    let in_repo = |model: &str| JobRequest {
+        workspace: Some(workspace.clone()),
+        model: Some(model.into()),
+        ..request("edit shared.txt")
+    };
+
+    let holder = subagent_gateway::jobs::submit_job(&state, in_repo("holder"), "test").await.unwrap();
+    let shared = std::path::Path::new(&workspace).join("shared.txt");
+    let start = Instant::now();
+    while !shared.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let taker = run_task(&state, in_repo("taker")).await;
+    let output = taker.output.unwrap();
+    assert!(output.contains("being edited by another subagent") && output.contains(&holder), "{output}");
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "A");
+    // The second job was also warned when it started.
+    let warned = state
+        .store
+        .events(&taker.id, 0)
+        .unwrap()
+        .iter()
+        .any(|event| event.kind == "warning" && event.payload["message"].as_str().unwrap().contains(&holder));
+    assert!(warned);
+
+    // Once the first run ends, the file is free again.
+    wait_job(&state, &holder).await;
+    let again = run_task(&state, in_repo("taker")).await;
+    assert!(again.output.unwrap().contains("wrote 1 bytes"));
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "B");
 }

@@ -1,5 +1,5 @@
 //! Background job engine: queue subagent runs, cap parallelism, stream events.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -7,8 +7,8 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::agent::tools::{build_tools, select_tools, ToolContext};
-use crate::agent::{run_subagent, RunResult};
+use crate::agent::tools::{build_tools, select_tools, ToolContext, WriteLog};
+use crate::agent::{run_subagent, RetryPolicy, RunResult};
 use crate::dto::JobRequest;
 use crate::error::{AppError, AppResult};
 use crate::messages::Message;
@@ -25,6 +25,7 @@ struct JobParams {
     system: Option<String>,
     tools: Option<Vec<String>>,
     max_turns: u32,
+    timeout_s: Option<f64>,
     first_user_message: Option<String>,
     cancel: Arc<AtomicBool>,
 }
@@ -36,6 +37,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
     let job_id = Uuid::new_v4().simple().to_string();
     let workspace = prepare_workspace(state, request.workspace.as_deref(), &job_id)?;
     let max_turns = request.max_turns.unwrap_or(state.settings.default_max_turns);
+    let timeout_s = request.timeout_s.filter(|seconds| *seconds > 0.0);
 
     state.store.create_job(
         &job_id,
@@ -48,6 +50,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         &request.task,
         request.tools.as_deref(),
         max_turns,
+        timeout_s,
     )?;
     state
         .store
@@ -66,6 +69,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         .lock()
         .unwrap()
         .insert(job_id.clone(), cancel.clone());
+    warn_about_shared_workspace(state, &job_id, &workspace)?;
 
     let params = JobParams {
         job_id: job_id.clone(),
@@ -75,6 +79,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         system: request.system,
         tools: request.tools,
         max_turns,
+        timeout_s,
         first_user_message,
         cancel,
     };
@@ -118,15 +123,18 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
         .lock()
         .unwrap()
         .insert(job_id.to_string(), cancel.clone());
+    let workspace = PathBuf::from(&job.workspace);
+    warn_about_shared_workspace(state, job_id, &workspace)?;
 
     let params = JobParams {
         job_id: job_id.to_string(),
         provider,
         model,
-        workspace: PathBuf::from(&job.workspace),
+        workspace,
         system: job.system,
         tools,
         max_turns,
+        timeout_s: job.timeout_s,
         first_user_message: None,
         cancel,
     };
@@ -145,6 +153,52 @@ pub fn cancel_job(state: &AppState, job_id: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Other queued or running jobs whose workspace overlaps `workspace`: the same
+/// folder, or one inside the other.
+pub fn workspace_conflicts(state: &AppState, job_id: &str, workspace: &Path) -> AppResult<Vec<String>> {
+    let mine = PathBuf::from(strip_verbatim(&workspace.to_string_lossy()));
+    let overlap = |other: &Path| {
+        let (a, b) = (lower(&mine), lower(other));
+        a.starts_with(&b) || b.starts_with(&a)
+    };
+    Ok(state
+        .store
+        .active_jobs()?
+        .into_iter()
+        .filter(|(id, other)| id != job_id && overlap(Path::new(other)))
+        .map(|(id, other)| format!("job {id} is also working in {other}"))
+        .collect())
+}
+
+/// Windows paths compare case-insensitively.
+fn lower(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Record a warning event when another job works in the same place. File
+/// tools refuse to edit a file another running job has written; commands
+/// are not covered, so the warning matters.
+fn warn_about_shared_workspace(state: &AppState, job_id: &str, workspace: &Path) -> AppResult<()> {
+    for conflict in workspace_conflicts(state, job_id, workspace)? {
+        emit(
+            state,
+            job_id,
+            "warning",
+            json!({
+                "message": format!(
+                    "{conflict}: both may edit the same files. The gateway stops two jobs \
+                     writing one file through its file tools, but not through commands"
+                )
+            }),
+        );
+    }
+    Ok(())
 }
 
 /// Windows canonicalize returns `\\?\C:\...` - strip the verbatim prefix for display.
@@ -185,6 +239,7 @@ async fn run_job(state: AppState, params: JobParams) {
         system,
         tools,
         max_turns,
+        timeout_s,
         first_user_message,
         cancel,
     } = params;
@@ -213,6 +268,7 @@ async fn run_job(state: AppState, params: JobParams) {
     let messages_before = state.store.messages(&job_id).map_or(0, |all| all.len());
     let data_dir = state.settings.data_dir.clone();
     let before = snapshot_async(workspace.clone(), data_dir.clone()).await;
+    let writes = WriteLog::new(&job_id, state.claims.clone());
 
     let outcome = execute_job(
         &state,
@@ -223,9 +279,12 @@ async fn run_job(state: AppState, params: JobParams) {
         &system,
         tools.as_deref(),
         max_turns,
+        timeout_s,
+        &writes,
         &cancel,
     )
     .await;
+    writes.release();
 
     // Open the review before the job turns terminal: whoever sees it finished
     // must also see that it still needs review.
@@ -240,6 +299,7 @@ async fn run_job(state: AppState, params: JobParams) {
         started_at: run_started,
         messages_before,
         commands_visible: provider.effective_protocol() != "cli",
+        written: writes.written(),
     };
     if let Err(error) = open_review(&state, &job_id, ended, &run, &before, &after) {
         tracing::error!("could not record the review for job {job_id}: {error}");
@@ -291,6 +351,7 @@ struct FinishedRun {
     started_at: String,
     messages_before: usize,
     commands_visible: bool,
+    written: std::collections::BTreeMap<String, u64>,
 }
 
 fn open_review(
@@ -311,6 +372,7 @@ fn open_review(
         shared_workspace: state
             .store
             .workspace_shared(job_id, &run.workspace, &run.started_at)?,
+        written: &run.written,
     });
     state.store.open_review(job_id, &report)
 }
@@ -364,6 +426,8 @@ async fn execute_job(
     system: &Option<String>,
     requested_tools: Option<&[String]>,
     max_turns: u32,
+    timeout_s: Option<f64>,
+    writes: &WriteLog,
     cancel: &AtomicBool,
 ) -> AppResult<RunResult> {
     // Resolve the wire protocol lazily and cache it on the provider.
@@ -382,10 +446,20 @@ async fn execute_job(
         }
     }
 
+    // The job's own timeout wins, then the provider's, then the gateway's.
+    provider.timeout_s = timeout_s
+        .or(provider.timeout_s)
+        .or(Some(state.settings.provider_timeout_s));
+    let retry = RetryPolicy {
+        retries: state.settings.provider_retries,
+        backoff: std::time::Duration::from_millis(state.settings.retry_backoff_ms),
+    };
+
     let available = build_tools(&ToolContext {
         workspace: workspace.to_path_buf(),
         allow_shell: state.settings.allow_shell,
         shell_timeout_s: state.settings.shell_timeout_s,
+        writes: writes.clone(),
     });
     let tools = select_tools(requested_tools, available).map_err(AppError::BadRequest)?;
 
@@ -411,7 +485,7 @@ async fn execute_job(
     // External programs get a plain path: not all of them accept the `\\?\` form.
     let cwd = PathBuf::from(strip_verbatim(&workspace.to_string_lossy()));
     Ok(run_subagent(
-        &provider, model, messages, &tools, &cwd, max_turns, cancel, emit_cb, persist,
+        &provider, model, messages, &tools, &cwd, max_turns, &retry, cancel, emit_cb, persist,
     )
     .await)
 }

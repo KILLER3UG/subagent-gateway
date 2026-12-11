@@ -15,12 +15,30 @@ use crate::messages::{Message, ModelReply, ToolSpec};
 use crate::providers::Provider;
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct ProviderError(pub String);
+#[error("{message}")]
+pub struct ProviderError {
+    pub message: String,
+    /// Worth another attempt: the failure is likely transient.
+    pub retryable: bool,
+    /// How long the provider asked us to wait (HTTP `Retry-After`).
+    pub retry_after: Option<Duration>,
+}
 
 impl ProviderError {
+    /// A failure that will happen again if retried as is.
     pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            retryable: false,
+            retry_after: None,
+        }
+    }
+
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self {
+            retryable: true,
+            ..Self::new(message)
+        }
     }
 }
 
@@ -53,8 +71,9 @@ pub fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(reqwest::Client::new)
 }
 
-/// Resolve `$ENV_VAR` / `${ENV_VAR}` references so secrets can stay out of config files.
-pub fn expand_env(input: &str) -> String {
+/// Resolve `$ENV_VAR` / `${ENV_VAR}` references so secrets can stay out of
+/// config files. Fails with the name of the first variable that is not set.
+pub fn expand_env(input: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -83,19 +102,47 @@ pub fn expand_env(input: &str) -> String {
         }
         if name.is_empty() {
             out.push('$');
-        } else {
-            out.push_str(&std::env::var(&name).unwrap_or_else(|_| format!("${name}")));
+            continue;
+        }
+        match std::env::var(&name) {
+            Ok(value) if !value.is_empty() => out.push_str(&value),
+            _ => return Err(name),
         }
     }
-    out
+    Ok(out)
 }
 
-pub fn api_key(provider: &Provider) -> Option<String> {
-    let expanded = expand_env(provider.api_key.as_deref()?);
-    if expanded.is_empty() || expanded.starts_with('$') {
-        None
-    } else {
-        Some(expanded)
+/// Where a provider's API key comes from, for display. Never the key itself.
+pub fn key_source(provider: &Provider) -> Option<String> {
+    if let Some(name) = &provider.api_key_env {
+        return Some(format!("env:{name}"));
+    }
+    let raw = provider.api_key.as_deref().filter(|key| !key.is_empty())?;
+    Some(match raw.strip_prefix('$') {
+        Some(name) => format!("env:{}", name.trim_start_matches('{').trim_end_matches('}')),
+        None => "file".to_string(),
+    })
+}
+
+/// The provider's API key, read from the environment when it is a reference.
+/// An unset variable is an error: sending no key would fail later, less clearly.
+pub fn api_key(provider: &Provider) -> Result<Option<String>, ProviderError> {
+    let missing = |name: &str| {
+        ProviderError::new(format!(
+            "provider {}: environment variable {name} (its API key) is not set. Set it where the \
+             gateway runs, or add it to the gateway's .env file, then restart the gateway",
+            provider.name
+        ))
+    };
+    if let Some(name) = provider.api_key_env.as_deref().filter(|name| !name.is_empty()) {
+        return match std::env::var(name) {
+            Ok(value) if !value.is_empty() => Ok(Some(value)),
+            _ => Err(missing(name)),
+        };
+    }
+    match provider.api_key.as_deref().filter(|key| !key.is_empty()) {
+        None => Ok(None),
+        Some(raw) => expand_env(raw).map(Some).map_err(|name| missing(&name)),
     }
 }
 
@@ -119,6 +166,44 @@ pub fn parse_arguments(raw: Option<&Value>) -> Value {
     }
 }
 
+/// A transport failure (no HTTP status), described by its root cause:
+/// reqwest's own message is only "error sending request for url".
+fn transport_error(url: &str, error: &reqwest::Error, timeout_s: f64) -> ProviderError {
+    if error.is_timeout() {
+        // Not retried: the same request would most likely time out again.
+        return ProviderError::new(format!(
+            "{url} did not finish its reply within {timeout_s:.0}s (timed out). Long replies, such \
+             as rewriting a large file, need more time: raise it with `subagent run --timeout \
+             <secs>`, the provider's timeout_s, or SUBAGENT_PROVIDER_TIMEOUT"
+        ));
+    }
+    let mut causes: Vec<String> = Vec::new();
+    let mut source: Option<&dyn std::error::Error> = Some(error);
+    while let Some(current) = source {
+        let text = current.to_string();
+        if !causes.iter().any(|seen| seen.contains(&text)) {
+            causes.push(text);
+        }
+        source = current.source();
+    }
+    let what = if error.is_connect() {
+        "could not connect to"
+    } else {
+        "request failed:"
+    };
+    let detail = causes.get(1..).map(|rest| rest.join(": ")).unwrap_or_default();
+    let detail = if detail.is_empty() { causes.join(": ") } else { detail };
+    if error.is_builder() {
+        return ProviderError::new(format!("invalid request to {url}: {detail}"));
+    }
+    ProviderError::transient(format!("{what} {url}: {detail}"))
+}
+
+/// Rate limits and server-side failures pass; client errors will not.
+fn status_retryable(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || status.as_u16() == 408 || (status.is_server_error() && status.as_u16() != 501)
+}
+
 pub async fn post_json(
     url: &str,
     headers: &[(&str, String)],
@@ -135,18 +220,29 @@ pub async fn post_json(
     let response = request
         .send()
         .await
-        .map_err(|error| ProviderError::new(format!("could not reach {url}: {error}")))?;
+        .map_err(|error| transport_error(url, &error, timeout_s))?;
     let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .map(|seconds| Duration::from_secs_f64(seconds.clamp(0.0, 300.0)));
     let text = response
         .text()
         .await
-        .map_err(|error| ProviderError::new(format!("{url}: {error}")))?;
+        .map_err(|error| transport_error(url, &error, timeout_s))?;
     if !status.is_success() {
-        return Err(ProviderError::new(format!(
+        let message = format!(
             "{url} returned HTTP {}: {}",
             status.as_u16(),
             truncate(&text, 500)
-        )));
+        );
+        return Err(ProviderError {
+            retryable: status_retryable(status),
+            retry_after,
+            ..ProviderError::new(message)
+        });
     }
     serde_json::from_str(&text)
         .map_err(|error| ProviderError::new(format!("{url} did not return JSON: {error}")))

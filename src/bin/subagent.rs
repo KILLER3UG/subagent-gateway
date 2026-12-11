@@ -3,7 +3,7 @@
 //! Other agent harnesses (Claude Code, Codex, Gemini CLI) call this through
 //! their shell tool to spawn subagents: point one at a folder, give it a task,
 //! and get the final answer back on stdout.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -25,8 +25,12 @@ struct Cli {
 enum Command {
     /// Start a subagent and wait for its answer
     Run {
-        /// What the subagent should do
-        task: String,
+        /// What the subagent should do (or use --task-file)
+        #[arg(required_unless_present = "task_file", conflicts_with = "task_file")]
+        task: Option<String>,
+        /// Read the task from a file ("-" for stdin): for long tasks
+        #[arg(long)]
+        task_file: Option<String>,
         /// Directory the subagent's file/shell tools operate in
         #[arg(long)]
         workspace: Option<String>,
@@ -38,15 +42,22 @@ enum Command {
         #[arg(long)]
         system: Option<String>,
         /// Extra context appended to the task
-        #[arg(long)]
+        #[arg(long, conflicts_with = "context_file")]
         context: Option<String>,
+        /// Read the context from a file ("-" for stdin)
+        #[arg(long)]
+        context_file: Option<String>,
         /// Comma-separated tool allowlist, or "*"
         #[arg(long)]
         tools: Option<String>,
         #[arg(long)]
         label: Option<String>,
+        /// Model turns before giving up (gateway default: 50)
         #[arg(long)]
         max_turns: Option<u32>,
+        /// Seconds to wait for each model reply (gateway default: 300)
+        #[arg(long)]
+        timeout: Option<f64>,
         /// Print the job id and return immediately
         #[arg(long)]
         detach: bool,
@@ -89,6 +100,19 @@ enum Command {
         /// Send the note back to the subagent and wait for another attempt
         #[arg(long)]
         retry: bool,
+        /// With --retry: start the new attempt and return without waiting
+        #[arg(long, requires = "retry")]
+        detach: bool,
+    },
+    /// Wait for a job to finish, then print its answer and review
+    Wait {
+        id: String,
+        /// Print live events while waiting
+        #[arg(long)]
+        follow: bool,
+        /// Give up after this many seconds (exit code 2; the job keeps running)
+        #[arg(long)]
+        timeout: Option<u64>,
     },
     /// List providers
     Providers,
@@ -175,11 +199,20 @@ fn print_event(event: &Value) {
                 .unwrap_or("")
         ),
         "job" => eprintln!("  · {}", payload),
+        "retry" => eprintln!(
+            "  ! provider failed, retry {} of {} in {:.0}s: {}",
+            payload["attempt"],
+            payload["of"],
+            payload["delay_s"].as_f64().unwrap_or(0.0),
+            payload["error"].as_str().unwrap_or("")
+        ),
+        "warning" => eprintln!("  ! {}", payload["message"].as_str().unwrap_or("")),
         _ => {}
     }
 }
 
-async fn wait_for(client: &Client, id: &str, follow: bool) -> Value {
+/// Poll until the job ends. `None` when `deadline` passes first.
+async fn wait_for(client: &Client, id: &str, follow: bool, deadline: Option<Instant>) -> Option<Value> {
     let mut seen = 0i64;
     loop {
         let job = match client
@@ -203,15 +236,19 @@ async fn wait_for(client: &Client, id: &str, follow: bool) -> Value {
         }
         let status = job.get("status").and_then(Value::as_str).unwrap_or("");
         if matches!(status, "done" | "failed" | "cancelled") {
-            return job;
+            return Some(job);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return None;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
 /// Print the evidence for every run since the last accepted one, on stderr:
-/// stdout stays reserved for the subagent's answer.
-fn print_review(review: &Value, key: Option<&str>) {
+/// stdout stays reserved for the subagent's answer. Never prints the review
+/// key: `subagent run` shows it once, when the job starts.
+fn print_review(review: &Value) {
     let id = review["job_id"].as_str().unwrap_or("");
     let rounds = review["rounds"].as_array().cloned().unwrap_or_default();
     let open = rounds
@@ -238,11 +275,20 @@ fn print_review(review: &Value, key: Option<&str>) {
 
         let files = report["files"].as_array().cloned().unwrap_or_default();
         eprintln!("files changed: {}", files.len());
+        let stray = list(&round["stray_files"]);
         for file in &files {
+            let path = file["path"].as_str().unwrap_or("?");
+            let tag = match (file["source"].as_str(), stray.contains(&path)) {
+                (_, true) => "  [stray]",
+                (Some("changed_after"), _) => "  [changed again after the subagent wrote it]",
+                (Some("unverified"), _) if report["commands_visible"] == true => {
+                    "  [not by its file tools: a command or someone else]"
+                }
+                _ => "",
+            };
             eprintln!(
-                "  {:<9} {}",
+                "  {:<9} {path}{tag}",
                 file["change"].as_str().unwrap_or("?"),
-                file["path"].as_str().unwrap_or("?")
             );
             for line in file["diff"].as_str().unwrap_or("").lines() {
                 eprintln!("      {line}");
@@ -257,6 +303,17 @@ fn print_review(review: &Value, key: Option<&str>) {
         let skipped = list(&report["skipped_dirs"]);
         if !skipped.is_empty() {
             eprintln!("  (not checked: {})", skipped.join(", "));
+        }
+        let outside = report["outside_changes"].as_array().cloned().unwrap_or_default();
+        if !outside.is_empty() {
+            eprintln!("changed outside this job while it ran (not its work): {}", outside.len());
+            for file in &outside {
+                eprintln!(
+                    "  {:<9} {}",
+                    file["change"].as_str().unwrap_or("?"),
+                    file["path"].as_str().unwrap_or("?")
+                );
+            }
         }
         if report["shared_workspace"] == true {
             eprintln!("  (another job used this workspace; some changes may be its own)");
@@ -285,7 +342,7 @@ fn print_review(review: &Value, key: Option<&str>) {
             eprintln!("\nstill running; wait for it to finish before deciding")
         }
         Some("pending") => {
-            let key = key.unwrap_or("<REVIEW KEY>");
+            let key = "<REVIEW KEY>";
             eprintln!(
                 "\nNOT ACCEPTED YET. Check the work above, then run one of:\n  subagent accept {id} --key {key}\n  subagent reject {id} \"what is wrong\" --retry --key {key}"
             )
@@ -302,12 +359,12 @@ fn list(value: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-async fn show_review(client: &Client, id: &str, key: Option<&str>) {
+async fn show_review(client: &Client, id: &str) {
     match client
         .call(reqwest::Method::GET, &format!("/jobs/{id}/review"), None)
         .await
     {
-        Ok(review) => print_review(&review, key),
+        Ok(review) => print_review(&review),
         Err(error) => die(format!("could not load the review: {error}")),
     }
 }
@@ -323,8 +380,12 @@ async fn decide(client: &Client, id: &str, body: Value) -> Value {
 }
 
 /// Wait for a run, print its answer on stdout and its review on stderr.
-async fn finish_run(client: &Client, id: &str, key: Option<&str>, follow: bool) {
-    let job = wait_for(client, id, follow).await;
+/// Exits 1 when the run failed, 2 when `deadline` passed first.
+async fn finish_run(client: &Client, id: &str, follow: bool, deadline: Option<Instant>) {
+    let Some(job) = wait_for(client, id, follow, deadline).await else {
+        eprintln!("job {id} is still running; `subagent wait {id}` waits again");
+        std::process::exit(2);
+    };
     let status = job.get("status").and_then(Value::as_str).unwrap_or("");
     let done = status == "done";
     if done {
@@ -337,10 +398,20 @@ async fn finish_run(client: &Client, id: &str, key: Option<&str>, follow: bool) 
             job.get("error").and_then(Value::as_str).unwrap_or(status)
         );
     }
-    show_review(client, id, key).await;
+    show_review(client, id).await;
     if !done {
         std::process::exit(1);
     }
+}
+
+/// A file's text, or stdin's for "-".
+fn read_text(path: &str, what: &str) -> String {
+    let result = if path == "-" {
+        std::io::read_to_string(std::io::stdin())
+    } else {
+        std::fs::read_to_string(path)
+    };
+    result.unwrap_or_else(|error| die(format!("could not read the {what} from {path}: {error}")))
 }
 
 fn open_browser(url: &str) {
@@ -363,17 +434,29 @@ async fn main() {
     match cli.command {
         Command::Run {
             task,
+            task_file,
             workspace,
             model,
             provider,
             system,
             context,
+            context_file,
             tools,
             label,
             max_turns,
+            timeout,
             detach,
             follow,
         } => {
+            let task = match (task, task_file) {
+                (Some(task), _) => task,
+                (None, Some(path)) => read_text(&path, "task"),
+                (None, None) => die("give a task, or --task-file"),
+            };
+            if task.trim().is_empty() {
+                die("the task is empty");
+            }
+            let context = context.or_else(|| context_file.map(|path| read_text(&path, "context")));
             let tools = tools.map(|tools| {
                 if tools == "*" {
                     vec!["*".to_string()]
@@ -395,6 +478,7 @@ async fn main() {
                 "tools": tools,
                 "label": label,
                 "max_turns": max_turns,
+                "timeout_s": timeout,
             });
             let job = match client.call(reqwest::Method::POST, "/jobs", Some(body)).await {
                 Ok(job) => job,
@@ -410,11 +494,14 @@ async fn main() {
             let key = job.get("review_key").and_then(Value::as_str);
             eprintln!("job {id}");
             eprintln!("review key {} (needed to accept or reject; not shown again later)", key.unwrap_or("?"));
+            for warning in list(&job["warnings"]) {
+                eprintln!("warning: {warning}");
+            }
             if detach {
                 println!("{id}");
                 return;
             }
-            finish_run(&client, &id, key, follow).await;
+            finish_run(&client, &id, follow, None).await;
         }
         Command::List { status } => {
             let path = match status {
@@ -441,7 +528,7 @@ async fn main() {
         }
         Command::Show { id, follow } => {
             let job = if follow {
-                wait_for(&client, &id, true).await
+                wait_for(&client, &id, true, None).await.unwrap_or_default()
             } else {
                 match client
                     .call(reqwest::Method::GET, &format!("/jobs/{id}"), None)
@@ -486,17 +573,30 @@ async fn main() {
                 Err(error) => die(error),
             }
         }
-        Command::Review { id } => show_review(&client, &id, None).await,
+        Command::Review { id } => show_review(&client, &id).await,
+        Command::Wait { id, follow, timeout } => {
+            let deadline = timeout.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+            finish_run(&client, &id, follow, deadline).await;
+        }
         Command::Accept { id, key, note } => {
             let body = json!({ "decision": "accept", "key": key, "note": note });
             decide(&client, &id, body).await;
             println!("accepted {id}");
         }
-        Command::Reject { id, note, key, retry } => {
+        Command::Reject {
+            id,
+            note,
+            key,
+            retry,
+            detach,
+        } => {
             let body = json!({ "decision": "reject", "key": key, "note": note, "retry": retry });
             decide(&client, &id, body).await;
-            if retry {
-                finish_run(&client, &id, Some(&key), false).await;
+            if detach {
+                eprintln!("rejected {id}; the subagent is trying again. `subagent wait {id}` waits for it");
+                println!("{id}");
+            } else if retry {
+                finish_run(&client, &id, false, None).await;
             } else {
                 println!("rejected {id}");
             }
@@ -512,10 +612,15 @@ async fn main() {
                     .or_else(|| provider["protocol"].as_str())
                     .unwrap_or("?");
                 println!(
-                    "{:<16} {:<16} {:<42} {}",
+                    "{:<16} {:<16} {:<42} {:<20} {}",
                     provider["name"].as_str().unwrap_or(""),
                     protocol,
                     provider["base_url"].as_str().unwrap_or(""),
+                    match provider["api_key_source"].as_str() {
+                        Some("file") => "key: PLAIN TEXT".to_string(),
+                        Some(source) => format!("key: {source}"),
+                        None => "key: none".to_string(),
+                    },
                     provider["models"]
                         .as_array()
                         .map(|models| models
@@ -525,6 +630,9 @@ async fn main() {
                             .join(", "))
                         .unwrap_or_default()
                 );
+                if let Some(warning) = provider["api_key_warning"].as_str() {
+                    eprintln!("  warning: {warning}");
+                }
             }
         }
         Command::Models => {

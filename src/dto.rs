@@ -20,6 +20,9 @@ pub struct JobRequest {
     pub max_turns: Option<u32>,
     #[serde(default)]
     pub label: Option<String>,
+    /// Seconds to wait for each model reply, overriding the provider's.
+    #[serde(default)]
+    pub timeout_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,8 +30,12 @@ pub struct ProviderIn {
     pub name: String,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// The key, or `$VAR`. An empty string removes the stored key.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Environment variable holding the key. Replaces a stored `api_key`.
+    #[serde(default)]
+    pub api_key_env: Option<String>,
     #[serde(default)]
     pub protocol: Option<String>,
     #[serde(default)]
@@ -52,7 +59,12 @@ pub struct ProviderOut {
     pub detected_protocol: Option<String>,
     pub models: Vec<String>,
     pub default_model: Option<String>,
-    pub timeout_s: f64,
+    /// Seconds per reply; `None` means the gateway default.
+    pub timeout_s: Option<f64>,
+    /// Where the API key comes from: `env:NAME`, `file` (plain text) or none.
+    pub api_key_source: Option<String>,
+    /// Set when the key setup needs attention: stored in plain text, or its variable is unset.
+    pub api_key_warning: Option<String>,
     pub command: Option<Vec<String>>,
     pub max_tokens: Option<u32>,
 }

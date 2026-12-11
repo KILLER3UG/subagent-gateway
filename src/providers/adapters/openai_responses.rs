@@ -87,10 +87,10 @@ impl ProtocolAdapter for OpenAiResponses {
             );
         }
         let mut headers = Vec::new();
-        if let Some(key) = api_key(provider) {
+        if let Some(key) = api_key(provider)? {
             headers.push(("Authorization", format!("Bearer {key}")));
         }
-        let data = post_json(&url, &headers, &body, provider.timeout_s).await?;
+        let data = post_json(&url, &headers, &body, provider.timeout()).await?;
 
         let mut text = String::new();
         let mut tool_calls = Vec::new();

@@ -1,6 +1,7 @@
 //! Runtime settings, all overridable with environment variables.
 use std::env;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -10,8 +11,21 @@ pub struct Settings {
     pub allow_shell: bool,
     pub shell_timeout_s: u64,
     pub default_max_turns: u32,
+    /// Seconds to wait for one model reply, unless the job or provider says otherwise.
+    pub provider_timeout_s: f64,
+    /// Extra attempts after a transient provider failure (connection, 429, 5xx).
+    pub provider_retries: u32,
+    /// Wait before the first retry; doubles on each later one.
+    pub retry_backoff_ms: u64,
     pub bind: String,
     pub static_dir: PathBuf,
+}
+
+fn parsed<T: FromStr>(name: &str, default: T) -> T {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(default)
 }
 
 impl Settings {
@@ -21,21 +35,15 @@ impl Settings {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("data")),
             gateway_token: env::var("GATEWAY_TOKEN").ok().filter(|value| !value.is_empty()),
-            max_parallel: env::var("SUBAGENT_MAX_PARALLEL")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(4),
+            max_parallel: parsed("SUBAGENT_MAX_PARALLEL", 4),
             allow_shell: env::var("SUBAGENT_ALLOW_SHELL")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
-            shell_timeout_s: env::var("SUBAGENT_SHELL_TIMEOUT")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(120),
-            default_max_turns: env::var("SUBAGENT_MAX_TURNS")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(16),
+            shell_timeout_s: parsed("SUBAGENT_SHELL_TIMEOUT", 120),
+            default_max_turns: parsed("SUBAGENT_MAX_TURNS", 50),
+            provider_timeout_s: parsed("SUBAGENT_PROVIDER_TIMEOUT", 300.0),
+            provider_retries: parsed("SUBAGENT_PROVIDER_RETRIES", 2),
+            retry_backoff_ms: parsed("SUBAGENT_RETRY_BACKOFF_MS", 2000),
             bind: env::var("SUBAGENT_BIND").unwrap_or_else(|_| "127.0.0.1:8077".to_string()),
             static_dir: env::var("SUBAGENT_UI_DIR")
                 .map(PathBuf::from)

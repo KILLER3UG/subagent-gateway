@@ -83,6 +83,8 @@ pub struct JobRow {
     pub task: String,
     pub tools: Option<Value>,
     pub max_turns: Option<i64>,
+    /// Seconds per model reply, when the job set its own.
+    pub timeout_s: Option<f64>,
     pub status: String,
     pub output: Option<String>,
     pub error: Option<String>,
@@ -122,6 +124,15 @@ impl JobStore {
     pub fn open(path: &Path) -> AppResult<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        // Columns added after the first release; older databases lack them.
+        let has_timeout: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'timeout_s')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_timeout {
+            conn.execute_batch("ALTER TABLE jobs ADD COLUMN timeout_s REAL")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -140,12 +151,13 @@ impl JobStore {
         task: &str,
         tools: Option<&[String]>,
         max_turns: u32,
+        timeout_s: Option<f64>,
     ) -> AppResult<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO jobs
-               (id, label, source, provider, model, workspace, system, task, tools, max_turns, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11)",
+               (id, label, source, provider, model, workspace, system, task, tools, max_turns, status, created_at, timeout_s)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'queued', ?11, ?12)",
             params![
                 id,
                 label,
@@ -157,7 +169,8 @@ impl JobStore {
                 task,
                 tools.map(|tools| serde_json::to_string(tools).unwrap_or_default()),
                 max_turns,
-                now()
+                now(),
+                timeout_s
             ],
         )?;
         Ok(())
@@ -327,9 +340,18 @@ impl JobStore {
         )?)
     }
 
+    /// Queued or running jobs: (id, workspace).
+    pub fn active_jobs(&self) -> AppResult<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, workspace FROM jobs WHERE status IN ('queued', 'running')")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     const JOB_COLUMNS: &'static str = "id, label, source, provider, model, workspace, system, task, \
         tools, max_turns, status, output, error, usage, created_at, started_at, finished_at, \
-        (SELECT state FROM reviews WHERE job_id = jobs.id ORDER BY round DESC LIMIT 1)";
+        (SELECT state FROM reviews WHERE job_id = jobs.id ORDER BY round DESC LIMIT 1), timeout_s";
 
     fn row_to_job(row: &Row<'_>) -> rusqlite::Result<JobRow> {
         Ok(JobRow {
@@ -355,6 +377,7 @@ impl JobStore {
             started_at: row.get(15)?,
             finished_at: row.get(16)?,
             review: row.get(17)?,
+            timeout_s: row.get(18)?,
         })
     }
 

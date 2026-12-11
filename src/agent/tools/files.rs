@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use walkdir::WalkDir;
 
-use crate::agent::tools::{Tool, ToolSpec};
+use crate::agent::tools::{Tool, ToolSpec, WriteLog};
 
 const MAX_OUTPUT: usize = 20_000;
 
@@ -126,6 +126,32 @@ impl Tool for ReadFile {
 
 pub struct WriteFile {
     pub sandbox: Sandbox,
+    pub writes: WriteLog,
+}
+
+/// Write `content` to `path` inside the workspace: claim the file for this
+/// job, create parent folders, re-check for symlink escapes, record the write.
+fn write_checked(
+    sandbox: &Sandbox,
+    writes: &WriteLog,
+    path: &str,
+    target: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let parent = target.parent().ok_or("invalid path")?;
+    writes.claim(target, path)?;
+    std::fs::create_dir_all(parent).map_err(|error| format!("{path}: {error}"))?;
+    // Re-check after resolving symlinks: the parent now exists.
+    let root = sandbox.root()?;
+    let resolved_parent = parent
+        .canonicalize()
+        .map_err(|error| format!("{path}: {error}"))?;
+    if resolved_parent != root && !resolved_parent.starts_with(&root) {
+        return Err(format!("path escapes the workspace: {path}"));
+    }
+    std::fs::write(target, content).map_err(|error| format!("{path}: {error}"))?;
+    writes.record(&root, target);
+    Ok(())
 }
 
 #[async_trait]
@@ -133,7 +159,9 @@ impl Tool for WriteFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_file".into(),
-            description: "Write text to a file in the workspace, creating parent directories."
+            description: "Write a whole file in the workspace, creating parent directories. \
+                Use it for new files. To change part of an existing file, use edit_file: \
+                resending a large file is slow and can time out."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -156,18 +184,151 @@ impl Tool for WriteFile {
             .and_then(Value::as_str)
             .ok_or("missing content")?;
         let target = self.sandbox.target(path, false)?;
-        let parent = target.parent().ok_or("invalid path")?;
-        std::fs::create_dir_all(parent).map_err(|error| format!("{path}: {error}"))?;
-        // Re-check after resolving symlinks: the parent now exists.
-        let root = self.sandbox.root()?;
-        let resolved_parent = parent
-            .canonicalize()
-            .map_err(|error| format!("{path}: {error}"))?;
-        if resolved_parent != root && !resolved_parent.starts_with(&root) {
-            return Err(format!("path escapes the workspace: {path}"));
-        }
-        std::fs::write(&target, content).map_err(|error| format!("{path}: {error}"))?;
+        write_checked(&self.sandbox, &self.writes, path, &target, content)?;
         Ok(format!("wrote {} bytes to {path}", content.len()))
+    }
+}
+
+pub struct EditFile {
+    pub sandbox: Sandbox,
+    pub writes: WriteLog,
+}
+
+struct Edit {
+    old: String,
+    new: String,
+    all: bool,
+}
+
+fn parse_edit(value: &Value) -> Result<Edit, String> {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    Ok(Edit {
+        old: text("old_string").ok_or("missing old_string")?,
+        new: text("new_string").ok_or("missing new_string")?,
+        all: value.get("replace_all").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+/// Where the first line of `old` appears, to help the model re-read the
+/// right spot when the whole of `old` does not match.
+fn near_misses(text: &str, old: &str) -> String {
+    let Some(first) = old.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains(first))
+        .map(|(number, _)| (number + 1).to_string())
+        .take(5)
+        .collect();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Its first line appears at line {}, so the lines after it differ: read the file \
+             there again and copy the text exactly.",
+            lines.join(", ")
+        )
+    }
+}
+
+/// Apply one find/replace. Models write `\n`; files on Windows often use
+/// `\r\n`, so an exact miss is retried with CRLF line endings.
+fn apply_edit(text: &str, edit: &Edit) -> Result<(String, usize), String> {
+    if edit.old.is_empty() {
+        return Err("old_string is empty: use write_file to create a file".into());
+    }
+    if edit.old == edit.new {
+        return Err("old_string and new_string are the same".into());
+    }
+    let mut old = edit.old.clone();
+    let mut new = edit.new.clone();
+    let mut count = text.matches(&old).count();
+    if count == 0 && text.contains("\r\n") && !old.contains("\r\n") && old.contains('\n') {
+        old = old.replace('\n', "\r\n");
+        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+        count = text.matches(&old).count();
+    }
+    match count {
+        0 => Err(format!(
+            "old_string was not found in the file.{}",
+            near_misses(text, &edit.old)
+        )),
+        1 => Ok((text.replacen(&old, &new, 1), 1)),
+        _ if edit.all => Ok((text.replace(&old, &new), count)),
+        _ => Err(format!(
+            "old_string occurs {count} times. Include more surrounding lines so it matches \
+             once, or set replace_all to change every occurrence"
+        )),
+    }
+}
+
+#[async_trait]
+impl Tool for EditFile {
+    fn spec(&self) -> ToolSpec {
+        let edit = json!({
+            "old_string": { "type": "string", "description": "Exact text to replace, including indentation. Must occur once unless replace_all." },
+            "new_string": { "type": "string", "description": "Text to put in its place (may be empty to delete)." },
+            "replace_all": { "type": "boolean", "description": "Replace every occurrence. Default false." }
+        });
+        let mut properties = json!({
+            "path": { "type": "string", "description": "Path relative to the workspace root." },
+            "edits": {
+                "type": "array",
+                "description": "Several replacements for this file, applied in order, all or nothing. Use instead of old_string/new_string.",
+                "items": { "type": "object", "properties": edit.clone(), "required": ["old_string", "new_string"] }
+            }
+        });
+        for (key, value) in edit.as_object().unwrap() {
+            properties[key] = value.clone();
+        }
+        ToolSpec {
+            name: "edit_file".into(),
+            description: "Change part of an existing file by exact find and replace, without \
+                resending the whole file. Read the file first and copy old_string exactly. \
+                Prefer this to write_file for any change to an existing file."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": properties,
+                "required": ["path"]
+            }),
+        }
+    }
+
+    async fn call(&self, arguments: Value) -> Result<String, String> {
+        let path = arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or("missing path")?;
+        let edits = match arguments.get("edits").and_then(Value::as_array) {
+            Some(list) if !list.is_empty() => list.iter().map(parse_edit).collect::<Result<Vec<_>, _>>()?,
+            _ => vec![parse_edit(&arguments)?],
+        };
+        let target = self.sandbox.target(path, true)?;
+        if !target.is_file() {
+            return Err(format!("not a file: {path} (use write_file to create one)"));
+        }
+        let mut text = std::fs::read_to_string(&target).map_err(|error| format!("{path}: {error}"))?;
+        let mut replaced = 0;
+        for (index, edit) in edits.iter().enumerate() {
+            let (next, count) = apply_edit(&text, edit).map_err(|error| {
+                if edits.len() > 1 {
+                    format!("edit {} of {}: {error} (no edits were applied)", index + 1, edits.len())
+                } else {
+                    error
+                }
+            })?;
+            text = next;
+            replaced += count;
+        }
+        write_checked(&self.sandbox, &self.writes, path, &target, &text)?;
+        Ok(format!(
+            "edited {path}: {replaced} replacement{}; the file now has {} lines",
+            if replaced == 1 { "" } else { "s" },
+            text.lines().count()
+        ))
     }
 }
 

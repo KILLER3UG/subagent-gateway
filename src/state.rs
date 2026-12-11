@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
 
+use crate::agent::tools::FileClaims;
 use crate::config::Settings;
 use crate::events::EventBus;
 use crate::providers::ProviderRegistry;
@@ -18,6 +19,8 @@ pub struct AppState {
     pub bus: EventBus,
     pub semaphore: Arc<Semaphore>,
     pub running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Files each running job has written, so two jobs never edit one file at once.
+    pub claims: FileClaims,
 }
 
 impl AppState {
@@ -33,6 +36,7 @@ impl AppState {
             bus: EventBus::new(),
             semaphore,
             running: Arc::new(Mutex::new(HashMap::new())),
+            claims: FileClaims::default(),
         })
     }
 }

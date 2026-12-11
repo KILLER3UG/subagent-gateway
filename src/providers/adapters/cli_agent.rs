@@ -113,12 +113,23 @@ impl ProtocolAdapter for CliAgent {
             .current_dir(workspace)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
-        let output = cmd
-            .output()
-            .await
-            .map_err(|error| ProviderError::new(format!("could not run {program}: {error}")))?;
+        let timeout_s = provider.timeout();
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs_f64(timeout_s.max(1.0)),
+            cmd.output(),
+        )
+        .await
+        .map_err(|_| {
+            ProviderError::new(format!(
+                "{program} did not finish within {timeout_s:.0}s (timed out). Raise it with \
+                 `subagent run --timeout <secs>`, the provider's timeout_s, or \
+                 SUBAGENT_PROVIDER_TIMEOUT"
+            ))
+        })?
+        .map_err(|error| ProviderError::new(format!("could not run {program}: {error}")))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {

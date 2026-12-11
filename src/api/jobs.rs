@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 use crate::dto::{Decision, JobRequest, MessageRequest, ReviewRequest};
 use crate::error::{AppError, AppResult};
 use crate::jobs::{cancel_job, continue_job, review_job, submit_job};
-use crate::review::{concerns, Report};
+use crate::review::{concerns, stray_files, Report};
 use crate::state::AppState;
-use crate::store::{JobEvent, JobRow};
+use crate::store::{JobEvent, JobRow, ReviewRound};
 
 #[derive(Serialize)]
 pub struct JobDetail {
@@ -28,6 +28,9 @@ pub struct CreatedJob {
     #[serde(flatten)]
     pub job: JobRow,
     pub review_key: Option<String>,
+    /// Things the caller should know before relying on the result, such as
+    /// another job working in the same folder.
+    pub warnings: Vec<String>,
 }
 
 pub async fn create(
@@ -40,7 +43,21 @@ pub async fn create(
         .get_job(&id)?
         .ok_or_else(|| AppError::Internal("job disappeared".into()))?;
     let review_key = state.store.review_key(&id)?;
-    Ok((StatusCode::ACCEPTED, Json(CreatedJob { job, review_key })))
+    let warnings = state
+        .store
+        .events(&id, 0)?
+        .into_iter()
+        .filter(|event| event.kind == "warning")
+        .filter_map(|event| event.payload["message"].as_str().map(str::to_string))
+        .collect();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(CreatedJob {
+            job,
+            review_key,
+            warnings,
+        }),
+    ))
 }
 
 pub async fn list(
@@ -102,6 +119,23 @@ pub async fn continue_one(
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
+/// Each round as JSON, with the concerns and stray files computed now: a
+/// round's concerns depend on the rounds after it.
+fn rounds_json(rounds: &[ReviewRound]) -> Vec<Value> {
+    let reports: Vec<&Report> = rounds.iter().map(|round| &round.report).collect();
+    rounds
+        .iter()
+        .enumerate()
+        .map(|(index, round)| {
+            let warnings = concerns(&round.report, &reports[index + 1..]);
+            let mut value = serde_json::to_value(round).unwrap_or(Value::Null);
+            value["concerns"] = json!(warnings);
+            value["stray_files"] = json!(stray_files(&round.report));
+            value
+        })
+        .collect()
+}
+
 pub async fn get_review(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -111,23 +145,51 @@ pub async fn get_review(
         .get_job(&id)?
         .ok_or_else(|| AppError::NotFound(format!("unknown job: {id}")))?;
     let rounds = state.store.reviews(&id)?;
-    let reports: Vec<&Report> = rounds.iter().map(|round| &round.report).collect();
-    let rounds: Vec<Value> = rounds
-        .iter()
-        .enumerate()
-        .map(|(index, round)| {
-            let warnings = concerns(&round.report, &reports[index + 1..]);
-            let mut value = serde_json::to_value(round).unwrap_or(Value::Null);
-            value["concerns"] = json!(warnings);
-            value
-        })
-        .collect();
     Ok(Json(json!({
         "job_id": job.id,
         "status": job.status,
         "review": job.review,
-        "rounds": rounds,
+        "rounds": rounds_json(&rounds),
     })))
+}
+
+/// Jobs with a review, newest first, each with a summary of its latest round:
+/// the dashboard's review queue.
+pub async fn list_reviews(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> AppResult<Json<Vec<Value>>> {
+    let wanted = params.get("state").map(String::as_str);
+    let limit = params
+        .get("limit")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(200);
+    let mut out = Vec::new();
+    for job in state.store.list_jobs(None, limit)? {
+        let Some(review) = job.review.as_deref() else { continue };
+        if wanted.is_some_and(|wanted| wanted != review) {
+            continue;
+        }
+        let rounds = state.store.reviews(&job.id)?;
+        let latest = rounds_json(&rounds).pop().unwrap_or(Value::Null);
+        let report = &latest["report"];
+        let count = |key: &str| report[key].as_array().map_or(0, Vec::len);
+        let failing = report["commands"]
+            .as_array()
+            .map_or(0, |commands| commands.iter().filter(|c| c["exit_code"] != 0).count());
+        out.push(json!({
+            "job": job,
+            "round": latest["round"],
+            "rounds": rounds.len(),
+            "outcome": report["outcome"],
+            "files": count("files"),
+            "outside_changes": count("outside_changes"),
+            "commands": count("commands"),
+            "failing_commands": failing,
+            "concerns": latest["concerns"],
+        }));
+    }
+    Ok(Json(out))
 }
 
 pub async fn decide_review(

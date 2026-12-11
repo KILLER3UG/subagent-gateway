@@ -4,12 +4,17 @@ Session: 44c97be5-1747-5fe2-9bcf-dd15f5cacc69 · 2026-12-12
 
 ## Current state
 
-- **Branch:** `gateway-fixes-ui`, created from `review-step`. Nothing is pushed and there is no PR.
+- **Branch:** merged into `main` locally, and `main` is checked out. The repo had no `main`
+  before, and history was linear (`review-step` → `gateway-fixes-ui`), so `main` was created
+  at the tip of `gateway-fixes-ui`: a fast-forward, with no merge commit. It contains all of
+  `review-step`. `gateway-fixes-ui` and `review-step` are kept. Nothing is pushed; there is
+  no remote.
 - **Commits on top of `review-step`:**
   - `276213e` Fix the issues from the first real subagent runs (backend, items 1-12)
   - `6aaaadb` Add a review view to the dashboard; fix quoting in run_command on Windows
-  - plus the commit that adds this file
-- **Tests:** `cargo test` passes 35 of 35 (25 existing plus 10 new). `cargo clippy --all-targets`
+  - `a3a0a83` Add the handoff note
+  - plus, on `main` only, the commit recording the merge in this file
+- **Tests:** `cargo test` on `main` passes 35 of 35 (25 existing plus 10 new). `cargo clippy --all-targets`
   is clean. The dashboard type-checks and builds.
 - **Uncommitted:** nothing. `ui/dist` and `data/` are gitignored. They are rebuilt and kept
   locally, not committed.
@@ -109,8 +114,7 @@ against the release build:
    `curl -X POST localhost:8077/providers -H "Content-Type: application/json" -d '{"name":"subq","api_key_env":"SUBQ_API_KEY"}'`.
 2. Re-run the trading session's two failed jobs. They should now use `edit_file`, survive
    slow replies (`--timeout 600` if needed), and show only their own changes.
-3. Review and merge `gateway-fixes-ui` into `review-step` / `main`, then push and open a PR
-   when wanted.
+3. Add a remote and push `main` when wanted. The repo has no remote yet.
 4. Optional: carry earlier runs' open flags into `/reviews`, add `--exclusive` to wait for a
    folder to be free, and add an MCP server for harnesses.
 

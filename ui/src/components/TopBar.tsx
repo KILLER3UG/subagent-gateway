@@ -1,8 +1,13 @@
+import type { View } from "../App";
+
 interface Props {
   filterLabel: string;
   running: number;
   total: number;
   connected: boolean;
+  view: View;
+  pendingReviews: number;
+  onView: (view: View) => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
 }
@@ -21,6 +26,9 @@ export default function TopBar({
   running,
   total,
   connected,
+  view,
+  pendingReviews,
+  onView,
   sidebarOpen,
   onToggleSidebar,
 }: Props) {
@@ -34,11 +42,26 @@ export default function TopBar({
         >
           <PanelIcon />
         </button>
-        <span className="topbar-title">Subagents</span>
-        <span className="filter-pill">
-          <span className="pill-dot" />
-          {filterLabel}
-        </span>
+        <div className="view-switch" role="tablist" aria-label="View">
+          <button role="tab" aria-selected={view === "jobs"} className={view === "jobs" ? "on" : ""} onClick={() => onView("jobs")}>
+            Subagents
+          </button>
+          <button
+            role="tab"
+            aria-selected={view === "reviews"}
+            className={view === "reviews" ? "on" : ""}
+            onClick={() => onView("reviews")}
+          >
+            Review
+            {pendingReviews > 0 && <span className="view-badge">{pendingReviews}</span>}
+          </button>
+        </div>
+        {view === "jobs" && (
+          <span className="filter-pill">
+            <span className="pill-dot" />
+            {filterLabel}
+          </span>
+        )}
       </div>
       <div className="telemetry">
         <span className="metric">

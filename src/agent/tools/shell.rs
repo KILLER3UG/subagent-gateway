@@ -46,11 +46,17 @@ impl Tool for RunCommand {
             None => self.sandbox.root()?,
         };
 
-        let mut cmd = if cfg!(windows) {
+        #[cfg(windows)]
+        let mut cmd = {
+            // Passed raw: Rust's argument quoting escapes `"` with backslashes,
+            // which cmd.exe does not understand, so `python -c "..."` broke.
+            // With /S, cmd drops the outer quotes and runs the rest verbatim.
             let mut cmd = Command::new("cmd");
-            cmd.arg("/C").arg(command);
+            cmd.raw_arg(format!("/D /S /C \"{command}\""));
             cmd
-        } else {
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(command);
             cmd

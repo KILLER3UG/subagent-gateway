@@ -76,6 +76,11 @@ export default function JobCard({ job, now, onOpen }: Props) {
           {job.status}
         </span>
         <span className="origin">{job.label ?? job.source ?? "api"}</span>
+        {job.review && job.status !== "running" && job.status !== "queued" && (
+          <span className={`review-badge review-${job.review}`}>
+            {job.review === "pending" ? "needs review" : job.review}
+          </span>
+        )}
         <span className="elapsed">{stamp}</span>
       </header>
 

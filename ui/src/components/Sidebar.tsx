@@ -1,3 +1,4 @@
+import type { View } from "../App";
 import type { JobStatus, Provider } from "../types";
 
 export type Filter = "all" | JobStatus;
@@ -12,6 +13,9 @@ interface Props {
   onFilter: (filter: Filter) => void;
   onProvider: (name: string | null) => void;
   onRefresh: () => void;
+  view: View;
+  pendingReviews: number;
+  onReviews: () => void;
 }
 
 const STATUS_ROWS: Array<{ value: Filter; label: string; dot: string }> = [
@@ -33,6 +37,9 @@ export default function Sidebar({
   onFilter,
   onProvider,
   onRefresh,
+  view,
+  pendingReviews,
+  onReviews,
 }: Props) {
   return (
     <aside className="sidebar">
@@ -45,12 +52,26 @@ export default function Sidebar({
       </div>
 
       <nav className="nav">
+        <button
+          className={`nav-row nav-review ${view === "reviews" ? "active" : ""} ${pendingReviews ? "has-pending" : ""}`}
+          onClick={onReviews}
+        >
+          <span className="nav-glyph" aria-hidden>
+            ✓
+          </span>
+          <span className="nav-label">Needs review</span>
+          <span className="nav-count">{pendingReviews}</span>
+        </button>
+      </nav>
+      <div className="divider" />
+
+      <nav className="nav">
         {STATUS_ROWS.map((row) => {
           const count = row.value === "all" ? total : (counts[row.value] ?? 0);
           return (
             <button
               key={row.value}
-              className={`nav-row ${filter === row.value ? "active" : ""}`}
+              className={`nav-row ${view === "jobs" && filter === row.value ? "active" : ""}`}
               onClick={() => onFilter(row.value)}
             >
               <span className={`nav-dot ${row.dot}`} />

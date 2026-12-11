@@ -1414,3 +1414,902 @@ details[open] .chevron {
 .preview {
   background: var(--surface-2);
 }
+
+/* ======================================================================
+   Review desk: queue on the left, report on the right, verdict docked
+   under the report. The diff is the one loud element; the rest is quiet.
+   ====================================================================== */
+:root {
+  --add: #4ade80;
+  --add-bg: #0f2418;
+  --add-gutter: #13301f;
+  --del: #f87171;
+  --del-bg: #2a1214;
+  --del-gutter: #3a171a;
+  --flag: #f5a524;
+  --flag-bg: #1f1606;
+  --focus: #60a5fa;
+}
+
+:where(button, input, textarea, summary):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+/* ---- top bar view switch ---- */
+.view-switch {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+}
+.view-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.view-switch button:hover {
+  color: var(--text);
+}
+.view-switch button.on {
+  background: #2c2c31;
+  color: #fafafa;
+}
+.view-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--flag);
+  color: #1a1204;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-grid;
+  place-items: center;
+}
+
+/* ---- sidebar entry ---- */
+.nav-glyph {
+  width: 16px;
+  height: 16px;
+  margin: 0 -3px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  color: var(--text-2);
+  border: 1px solid #3a3a40;
+  flex: none;
+}
+.nav-review.has-pending .nav-glyph {
+  border-color: var(--flag);
+  color: var(--flag);
+}
+.nav-review.has-pending .nav-count {
+  color: var(--flag);
+  font-weight: 600;
+}
+
+/* ---- job card badge ---- */
+.review-badge {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid #3a3a40;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.review-pending {
+  color: var(--flag);
+  border-color: #4a3410;
+  background: var(--flag-bg);
+}
+.review-accepted {
+  color: var(--add);
+  border-color: #14301f;
+}
+.review-rejected {
+  color: var(--del);
+  border-color: #3a1c1a;
+}
+
+/* ---- layout ---- */
+.rv {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) 1fr;
+  border-top: 1px solid var(--divider);
+}
+.rv-queue {
+  min-height: 0;
+  border-right: 1px solid var(--divider);
+  background: #0c0c0e;
+}
+.rv-queue-scroll {
+  height: 100%;
+  overflow-y: auto;
+  padding: 16px 10px 24px;
+}
+.rv-qtitle {
+  margin: 0 8px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rv-qtitle-sub {
+  margin-top: 26px;
+  color: var(--text-2);
+  font-weight: 500;
+}
+.rv-count {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.rv-qempty {
+  margin: 0 8px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.rv-qlist {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.rv-qrow {
+  width: 100%;
+  display: flex;
+  gap: 10px;
+  padding: 10px 10px 11px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rv-qrow:hover {
+  background: #141417;
+}
+.rv-qrow.selected {
+  background: var(--surface);
+  border-color: var(--hairline);
+}
+.rv-qlist-quiet .rv-qrow {
+  opacity: 0.72;
+}
+.rv-qlist-quiet .rv-qrow.selected,
+.rv-qlist-quiet .rv-qrow:hover {
+  opacity: 1;
+}
+.rv-qstate {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.rv-state-pending {
+  background: var(--flag);
+  box-shadow: 0 0 0 3px rgba(245, 165, 36, 0.14);
+}
+.rv-state-accepted {
+  background: var(--add);
+}
+.rv-state-rejected {
+  background: var(--del);
+}
+.rv-state-running {
+  background: var(--orange);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+.rv-qbody {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.rv-qtask {
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: #ececee;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.rv-qmeta {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.rv-qtime {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.rv-qchips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.rv-chip {
+  font-size: 11.5px;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: #1a1a1d;
+  color: var(--text-2);
+}
+.rv-chip-flag {
+  background: var(--flag-bg);
+  color: var(--flag);
+}
+.rv-chip-bad {
+  background: var(--del-bg);
+  color: var(--del);
+}
+.rv-qactive {
+  display: flex;
+  gap: 10px;
+  padding: 7px 10px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.rv-qactive .rv-qstate {
+  margin-top: 5px;
+}
+
+/* ---- report ---- */
+.rv-report {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.rv-report-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+.rv-report-inner {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 28px 32px 48px;
+}
+.rv-blank {
+  margin: auto;
+  max-width: 380px;
+  padding: 40px 24px;
+  text-align: center;
+}
+.rv-blank h2 {
+  margin: 0 0 8px;
+  font-size: 18px;
+  font-weight: 600;
+}
+.rv-blank p {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.55;
+}
+.rv-head-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rv-verdict {
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #3a3a40;
+  color: var(--text-2);
+}
+.rv-verdict-pending {
+  color: var(--flag);
+  border-color: #4a3410;
+}
+.rv-verdict-accepted {
+  color: var(--add);
+  border-color: #14301f;
+}
+.rv-verdict-rejected {
+  color: var(--del);
+  border-color: #3a1c1a;
+}
+.rv-head-link {
+  margin-left: auto;
+}
+.rv-task {
+  margin: 14px 0 8px;
+  font-size: 22px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: #f6f6f7;
+  max-width: 34em;
+  overflow-wrap: anywhere;
+}
+.rv-sub {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+.rv-sub b {
+  color: var(--text);
+  font-weight: 500;
+}
+.rv-mono,
+.rv-path,
+.rv-code,
+.rv-cmd-text {
+  font-family: var(--mono);
+}
+.rv-mono {
+  font-size: 12.5px;
+}
+.rv-fulltask {
+  margin: 4px 0 10px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.rv-fulltask summary {
+  cursor: pointer;
+}
+.rv-fulltask pre {
+  margin: 8px 0 0;
+  padding: 12px 14px;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: var(--surface);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 12.5px;
+}
+.rv-joberror {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--del-bg);
+  color: #fecaca;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  white-space: pre-wrap;
+}
+.rv-link {
+  border: none;
+  background: none;
+  padding: 2px 0;
+  color: #93b4f5;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.rv-link:hover {
+  color: #c3d5fb;
+  text-decoration: underline;
+}
+.rv-quiet {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0;
+}
+.rv-notice {
+  margin: 18px 0 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #0f1a2e;
+  color: #bcd0f7;
+  font-size: 13.5px;
+}
+
+/* ---- runs ---- */
+.rv-rounds {
+  display: flex;
+  gap: 6px;
+  margin: 24px 0 0;
+  flex-wrap: wrap;
+}
+.rv-round {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.rv-round.active {
+  background: var(--surface);
+  color: var(--text);
+}
+.rv-round-state {
+  font-size: 12px;
+}
+.rv-state-text-pending {
+  color: var(--flag);
+}
+.rv-state-text-accepted {
+  color: var(--add);
+}
+.rv-state-text-rejected {
+  color: var(--del);
+}
+.rv-note {
+  margin: 14px 0 0;
+  padding: 10px 14px;
+  border-left: 2px solid #3a3a40;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.rv-note span {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 2px;
+}
+
+/* ---- flags & facts ---- */
+.rv-flags {
+  margin: 24px 0 0;
+  padding: 14px 18px 14px 16px;
+  border-left: 3px solid var(--flag);
+  border-radius: 4px 10px 10px 4px;
+  background: var(--flag-bg);
+}
+.rv-flags h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--flag);
+}
+.rv-flags ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: #f4e3c4;
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+.rv-clear {
+  margin: 24px 0 0;
+  color: var(--add);
+  font-size: 13.5px;
+}
+.rv-facts {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--text-2);
+}
+.rv-facts .bad {
+  color: var(--del);
+}
+.rv-facts .warn {
+  color: var(--flag);
+}
+
+/* ---- sections ---- */
+.rv-section {
+  margin-top: 32px;
+}
+.rv-section h3,
+.rv-flags h3 {
+  text-transform: none;
+  letter-spacing: normal;
+}
+.rv-section h3 {
+  margin: 0 0 10px;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 600;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.rv-section > .rv-link {
+  float: right;
+  margin-top: -32px;
+}
+
+/* ---- files ---- */
+.rv-files,
+.rv-cmds,
+.rv-outside {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.rv-file + .rv-file,
+.rv-cmd + .rv-cmd,
+.rv-outside li + li {
+  border-top: 1px solid var(--hairline);
+}
+.rv-file-head,
+.rv-cmd-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: none;
+  background: #141416;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rv-file-head:hover,
+.rv-cmd-head:hover {
+  background: #19191c;
+}
+.rv-mark {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+.rv-mark-created {
+  background: var(--add-bg);
+  color: var(--add);
+}
+.rv-mark-modified {
+  background: #172238;
+  color: #93b4f5;
+}
+.rv-mark-deleted {
+  background: var(--del-bg);
+  color: var(--del);
+}
+.rv-path {
+  font-size: 12.5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.rv-tag {
+  font-size: 11.5px;
+  padding: 1px 7px;
+  border-radius: 5px;
+  background: #1f1f23;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.rv-tag-warn {
+  background: var(--flag-bg);
+  color: var(--flag);
+}
+.rv-stats {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.rv-plus {
+  color: var(--add);
+}
+.rv-minus {
+  color: var(--del);
+}
+.rv-nodiff {
+  padding: 10px 14px;
+}
+
+/* ---- the diff: line numbers, sign, code ---- */
+.rv-diff {
+  overflow-x: auto;
+  background: #0d0d0f;
+  border-top: 1px solid var(--hairline);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.rv-diff-row {
+  display: grid;
+  grid-template-columns: 48px 48px 20px 1fr;
+  min-width: max-content;
+}
+.rv-ln {
+  padding: 0 8px;
+  text-align: right;
+  color: #4b4b53;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.rv-sign {
+  text-align: center;
+  user-select: none;
+}
+.rv-code {
+  padding-right: 16px;
+  white-space: pre;
+  color: #d6d6da;
+}
+.rv-add {
+  background: var(--add-bg);
+}
+.rv-add .rv-ln {
+  background: var(--add-gutter);
+  color: #5fb27f;
+}
+.rv-add .rv-sign,
+.rv-add .rv-code {
+  color: #b9f5cf;
+}
+.rv-del {
+  background: var(--del-bg);
+}
+.rv-del .rv-ln {
+  background: var(--del-gutter);
+  color: #c07a7a;
+}
+.rv-del .rv-sign,
+.rv-del .rv-code {
+  color: #fecaca;
+}
+.rv-dnote .rv-code {
+  color: var(--muted);
+  font-family: inherit;
+  font-style: italic;
+  font-size: 12px;
+}
+.rv-diff-hunk {
+  display: flex;
+  gap: 12px;
+  padding: 3px 12px;
+  background: #121a2a;
+  color: #7f9cd6;
+  font-size: 12px;
+}
+.rv-diff-gap {
+  width: 84px;
+  text-align: center;
+}
+
+/* ---- commands ---- */
+.rv-exit {
+  flex: none;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.rv-exit.ok {
+  background: var(--add-bg);
+  color: var(--add);
+}
+.rv-exit.bad {
+  background: var(--del-bg);
+  color: var(--del);
+}
+.rv-cmd-text {
+  font-size: 12.5px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  flex: 1;
+}
+.rv-cmd-out {
+  margin: 0;
+  padding: 12px 14px;
+  max-height: 320px;
+  overflow: auto;
+  background: #0d0d0f;
+  border-top: 1px solid var(--hairline);
+  color: #c4c4ca;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+.rv-outside {
+  margin-top: 10px;
+}
+.rv-outside li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  opacity: 0.8;
+}
+
+/* ---- verdict dock ---- */
+.rv-dock {
+  flex: none;
+  display: flex;
+  gap: 16px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  padding: 14px 32px 16px;
+  border-top: 1px solid var(--hairline);
+  background: #101012;
+}
+.rv-dock-fields {
+  flex: 1 1 420px;
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+}
+.rv-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.rv-field-key {
+  flex: 0 1 230px;
+}
+.rv-field-note {
+  flex: 1;
+}
+.rv-field input,
+.rv-field textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #2e2e33;
+  background: var(--composer);
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  resize: vertical;
+}
+.rv-field input {
+  height: 38px;
+  font-family: var(--mono);
+  letter-spacing: 0.08em;
+}
+.rv-field textarea {
+  min-height: 38px;
+}
+.rv-field input::placeholder {
+  font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+  letter-spacing: normal;
+}
+.rv-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.rv-dock-error {
+  flex-basis: 100%;
+  margin: 0 0 4px;
+  color: var(--del);
+  font-size: 13px;
+  text-align: right;
+}
+.rv-btn {
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.rv-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.rv-btn-accept {
+  background: #16a34a;
+  color: #f0fdf4;
+}
+.rv-btn-accept:not(:disabled):hover {
+  background: #15803d;
+}
+.rv-btn-reject {
+  background: transparent;
+  border-color: #4a2224;
+  color: var(--del);
+}
+.rv-btn-retry {
+  background: #2a1214;
+  border-color: #4a2224;
+  color: #fecaca;
+}
+.rv-btn-reject:not(:disabled):hover,
+.rv-btn-retry:not(:disabled):hover {
+  background: #3a171a;
+}
+
+@media (max-width: 860px) {
+  .rv {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 38%) 1fr;
+  }
+  .rv-queue {
+    border-right: none;
+    border-bottom: 1px solid var(--divider);
+  }
+  .rv-report-inner {
+    padding: 20px 16px 32px;
+  }
+  /* No room to pin the verdict: it scrolls in after the report. */
+  .rv-report {
+    overflow-y: auto;
+  }
+  .rv-report-scroll {
+    flex: none;
+    overflow: visible;
+  }
+  .rv-dock {
+    padding: 12px 16px;
+  }
+  .rv-dock-fields {
+    flex-direction: column;
+  }
+  .rv-field-key {
+    flex: none;
+  }
+  .rv-diff-row {
+    grid-template-columns: 36px 36px 16px 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rv-state-running,
+  .status-running .dot {
+    animation: none;
+  }
+}
+.rv-report,
+.rv-section {
+  margin-bottom: 0;
+}
+.rv-from {
+  margin-left: 6px;
+  font-size: 12px;
+  color: #b8925a;
+}

@@ -38,14 +38,25 @@ LM Studio · OpenAI · Anthropic · Gemini · OpenRouter · any CLI agent
   pulls the model list from `GET /models` when the provider supports it.
 - **Five adapter types** - `openai_chat`, `openai_responses`, `anthropic`, `gemini`, and
   `cli` (runs an installed agent CLI headlessly - the clean way to use a subscription).
-- **Real subagent tool loop** - file tools (`read_file`, `write_file`, `list_dir`,
-  `search_files`), `web_fetch`, and an opt-in `run_command`. Tools are sandboxed to the job's
-  workspace.
+- **Real subagent tool loop** - file tools (`read_file`, `write_file`, `edit_file`,
+  `list_dir`, `search_files`), `web_fetch`, and an opt-in `run_command`. Tools are sandboxed to
+  the job's workspace. `edit_file` is an exact find/replace (one edit or several, all or
+  nothing), so changing a large file never means resending all of it.
+- **Resilient provider calls** - a configurable reply timeout with errors that name the real
+  cause, and retries with exponential backoff for connection failures, 408, 429 and 5xx
+  (honouring `Retry-After`). Timeouts are not retried: the same request would time out again.
 - **Multi-turn sessions** - continue any finished subagent with `POST /jobs/{id}/messages`.
 - **Review before accepting** - each run ends with a report of the files changed (with line
   diffs) and commands run, as seen by the gateway, and stays `pending` until the main agent
-  accepts or rejects it. Subagents cannot decide their own review.
-- **Live dashboard** - every job streams over SSE; click a card for its transcript.
+  accepts or rejects it. Subagents cannot decide their own review. Changes are attributed:
+  the gateway records what the job's file tools wrote, so edits made by someone else during
+  the run are listed apart, a file changed again after the subagent wrote it is flagged, and
+  leftover scratch files (`.scratch_*`, `*.bak`, `tmp_*`...) are flagged.
+- **No two jobs on one file** - a running job owns the files it has written; another job's
+  file tools are refused until its run ends, and jobs sharing a folder get a warning.
+- **Live dashboard** - every job streams over SSE; click a card for its transcript. The
+  Review view lists runs waiting for a verdict with their red flags, line diffs and
+  command results, and accepts or rejects them (with the review key).
 - **Parallelism** - up to `SUBAGENT_MAX_PARALLEL` subagents at once (default 4), the rest queue.
 
 ## Quickstart
@@ -82,8 +93,19 @@ Or use the CLI on your PATH (`cargo install --path .` installs `subagent`).
 
 ## Registering providers
 
-Anything that speaks an OpenAI-style, Anthropic or Gemini API works. Secrets can stay in
-environment variables via `$ENV_VAR` references.
+Anything that speaks an OpenAI-style, Anthropic or Gemini API works. Keep keys out of
+`providers.json`: name the environment variable that holds the key with `api_key_env` (or use a
+`$ENV_VAR` reference in `api_key`). The variable is read when a job runs, so it can live in the
+gateway's `.env` file; if it is unset, the job fails with a message naming it. Keys stored in
+plain text still work, but `GET /providers`, `subagent providers` and the startup log flag them.
+
+To move an existing plain-text key, put it in `.env` (e.g. `SUBQ_API_KEY=...`), restart the
+gateway, and re-register with just the variable name - the stored copy is removed:
+
+```bash
+curl -X POST localhost:8077/providers -H "Content-Type: application/json" \
+  -d '{"name":"subq","api_key_env":"SUBQ_API_KEY"}'
+```
 
 ```bash
 # local models (LM Studio, Ollama, vLLM)
@@ -92,7 +114,7 @@ curl -X POST localhost:8077/providers -H "Content-Type: application/json" \
 
 # OpenAI (Chat Completions or Responses - auto-detected)
 curl -X POST localhost:8077/providers -H "Content-Type: application/json" \
-  -d '{"name":"openai","base_url":"https://api.openai.com/v1","api_key":"$OPENAI_API_KEY"}'
+  -d '{"name":"openai","base_url":"https://api.openai.com/v1","api_key_env":"OPENAI_API_KEY"}'
 
 # Anthropic (native Messages API)
 curl -X POST localhost:8077/providers -H "Content-Type: application/json" \
@@ -130,21 +152,30 @@ tools - the CLI brings its own.
 
 ```
 subagent run [OPTIONS] <TASK>      start a subagent and wait for its answer
+  --task-file <PATH>                read the task from a file ("-" = stdin) instead
   --workspace <DIR>                 folder the subagent's tools operate in
   --provider <NAME> --model <M>      pick a model ("provider/model" also works)
   --system <TEXT>                   steer the subagent
   --context <TEXT>                  extra material appended to the task
+  --context-file <PATH>             the same, from a file ("-" = stdin)
   --tools <LIST>                    comma-separated allowlist, or "*"
   --label <NAME>                    who spawned it (shows on the dashboard)
-  --max-turns <N>                   model turns before giving up
+  --max-turns <N>                   model turns before giving up (default 50)
+  --timeout <SECS>                  seconds to wait for each model reply (default 300)
   --detach                          print the job id and return
   --follow                          print live events while waiting
 
 subagent list [--status STATUS]    recent jobs
 subagent show <ID> [--follow]      transcript + output
+subagent wait <ID> [--follow] [--timeout SECS]
+                                  wait for a job, then print its answer and review
+                                  (exit 1 if it failed, 2 if --timeout passed first)
 subagent review <ID>               files changed, commands run and their results
 subagent accept <ID> --key <KEY> [--note TEXT]  accept the work
-subagent reject <ID> <NOTE> --key <KEY> [--retry]  reject it; --retry sends the note back to the subagent
+subagent reject <ID> <NOTE> --key <KEY> [--retry [--detach]]
+                                  reject it; --retry sends the note back to the subagent and
+                                  waits for the new attempt; --detach returns at once
+                                  (collect it later with `subagent wait`)
 subagent cancel <ID>              stop a running subagent
 subagent providers               registered providers
 subagent models                  every available provider/model
@@ -154,8 +185,9 @@ subagent dashboard               open the dashboard
 `subagent run` prints only the final answer on stdout (exit 0), so a harness can capture it
 cleanly; diagnostics and the review report go to stderr, and failures exit 1.
 
-`<KEY>` is the job's review key, which `subagent run` prints on stderr. It is given only to
-whoever started the job; a lost key cannot be recovered.
+`<KEY>` is the job's review key, which `subagent run` prints once on stderr when the job
+starts. No other command prints it again. It is given only to whoever started the job; a lost
+key cannot be recovered.
 
 ## Wiring other harnesses
 
@@ -168,6 +200,8 @@ When you need a subtask done by another model, run:
 stderr, inspect the changed files yourself and check the commands' results. Then run
 `subagent accept <id> --key <key>`, or `subagent reject <id> "what is wrong" --retry --key <key>`.
 The review key is on stderr too: keep it, and never put it in a subagent's task or context.
+For a long task, write it to a file and pass --task-file. If your shell tool has a time limit,
+start with --detach and collect the result with `subagent wait <id> --timeout 300`.
 ```
 
 Codex CLI and Gemini CLI work the same way through their shell tools. A native MCP server
@@ -182,7 +216,7 @@ for harnesses that prefer tools over shells is on the roadmap.
 | DELETE | `/providers/{name}` | remove a provider |
 | POST | `/providers/{name}/detect` | re-run detection and discovery |
 | GET | `/models` | flat list of provider/models |
-| POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, max_turns?, label?}`; the reply's `review_key` is needed to review it |
+| POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, max_turns?, timeout_s?, label?}`; the reply's `review_key` is needed to review it, and `warnings` lists other jobs in the same folder |
 | GET | `/jobs?status=&limit=` | list jobs |
 | GET | `/jobs/{id}` | job detail: transcript + events |
 | POST | `/jobs/{id}/cancel` | ask a running job to stop |
@@ -190,6 +224,7 @@ for harnesses that prefer tools over shells is on the roadmap.
 | GET | `/jobs/{id}/review` | review state plus the evidence from each run |
 | POST | `/jobs/{id}/review` | decide it `{decision: "accept" or "reject", key, note?, retry?}` |
 | GET | `/jobs/{id}/events` | SSE stream for one job (replays history, then live) |
+| GET | `/reviews?state=` | jobs with a review, each with a summary of its latest run (the dashboard's queue) |
 | GET | `/events` | SSE stream for all jobs (the dashboard) |
 | GET | `/` | dashboard |
 
@@ -203,7 +238,10 @@ Environment variables (or a `.env` file):
 | `SUBAGENT_DATA_DIR` | `data` | providers.json, sessions.db, workspaces |
 | `SUBAGENT_UI_DIR` | `ui/dist` | built dashboard |
 | `SUBAGENT_MAX_PARALLEL` | `4` | concurrent subagents |
-| `SUBAGENT_MAX_TURNS` | `16` | model turns per subagent |
+| `SUBAGENT_MAX_TURNS` | `50` | model turns per subagent |
+| `SUBAGENT_PROVIDER_TIMEOUT` | `300` | seconds per model reply, unless the job or provider sets `timeout_s` |
+| `SUBAGENT_PROVIDER_RETRIES` | `2` | extra attempts after a transient provider failure |
+| `SUBAGENT_RETRY_BACKOFF_MS` | `2000` | wait before the first retry; doubles each time (max 60s) |
 | `SUBAGENT_ALLOW_SHELL` | `0` | expose the `run_command` tool |
 | `SUBAGENT_SHELL_TIMEOUT` | `120` | seconds per command |
 | `GATEWAY_TOKEN` | unset | require `Authorization: Bearer …` on API calls |
@@ -217,6 +255,12 @@ Environment variables (or a `.env` file):
   the gateway's database directly.
 - File tools are sandboxed to the job's workspace, and API keys never leave the server
   (responses omit them).
+- The file lock between jobs covers the gateway's file tools only. Commands (and CLI agents)
+  can still write anything; the workspace warning and the review's attribution are the guard
+  there.
+
+Provider files written before `timeout_s` became optional stored `120` on every provider; that
+value is now read as "use the gateway default". Set any other value to pin a provider's timeout.
 
 ## Project layout
 
@@ -240,6 +284,8 @@ src/
   events.rs              SSE broadcast bus
   api/                   axum routes
 ui/                      React + TypeScript dashboard
+ui/src/components/ReviewView.tsx   review queue, report and verdict
+ui/src/components/DiffView.tsx     line diffs with old/new line numbers
 tests/gateway.rs         end-to-end tests against a fake multi-protocol provider
 ```
 

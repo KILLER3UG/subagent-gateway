@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "./api";
-import type { GatewayEvent, Job, JobDetail, JobEvent, JobStatus, Provider } from "./types";
+import type { GatewayEvent, Job, JobDetail, JobEvent, JobStatus, Provider, ReviewSummary } from "./types";
 import JobCard from "./components/JobCard";
 import JobChat from "./components/JobChat";
+import ReviewView from "./components/ReviewView";
 import Sidebar from "./components/Sidebar";
 import type { Filter } from "./components/Sidebar";
 import TopBar from "./components/TopBar";
+
+export type View = "jobs" | "reviews";
 
 export interface JobView extends Job {
   events: JobEvent[];
@@ -31,6 +34,28 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [view, setView] = useState<View>(() =>
+    window.location.hash === "#reviews" ? "reviews" : "jobs",
+  );
+  const [reviews, setReviews] = useState<ReviewSummary[]>([]);
+  // Bumped on every job or review event, so an open report reloads.
+  const [reviewVersion, setReviewVersion] = useState(0);
+
+  useEffect(() => {
+    const hash = view === "reviews" ? "#reviews" : "";
+    if (window.location.hash !== hash) {
+      history.replaceState(null, "", `${window.location.pathname}${window.location.search}${hash}`);
+    }
+  }, [view]);
+
+  const refreshReviews = useCallback(async () => {
+    try {
+      setReviews(await api.reviews());
+      setReviewVersion((value) => value + 1);
+    } catch {
+      // The next event retries.
+    }
+  }, []);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(
     () => localStorage.getItem("subagent_sidebar") !== "closed",
   );
@@ -54,10 +79,11 @@ export default function App() {
       const [rows, providerRows] = await Promise.all([api.jobs(), api.providers()]);
       setProviders(providerRows);
       setJobs((previous) => rows.reduce((map, job) => merge(map, job, []), previous));
+      void refreshReviews();
     } catch {
       setConnected(false);
     }
-  }, []);
+  }, [refreshReviews]);
 
   useEffect(() => {
     void refresh();
@@ -100,9 +126,16 @@ export default function App() {
       if (event.type === "job" || event.type === "turn") {
         void refreshOne(event.job_id);
       }
+      // A run ending opens a review; a verdict closes one.
+      const ended =
+        event.type === "job" &&
+        ["done", "failed", "cancelled"].includes(String(event.payload.status ?? ""));
+      if (ended || event.type === "review") {
+        void refreshReviews();
+      }
     };
     return () => source.close();
-  }, [refreshOne]);
+  }, [refreshOne, refreshReviews]);
 
   useEffect(() => {
     if (!selected) return;
@@ -132,6 +165,10 @@ export default function App() {
     for (const job of all) map[job.provider] = (map[job.provider] ?? 0) + 1;
     return map;
   }, [all]);
+  const pendingReviews = reviews.filter(
+    (item) => item.job.review === "pending" && !["running", "queued"].includes(item.job.status),
+  ).length;
+  const active = all.filter((job) => job.status === "running" || job.status === "queued");
   const visible = all.filter(
     (job) =>
       (filter === "all" || job.status === filter) &&
@@ -158,8 +195,22 @@ export default function App() {
         total={all.length}
         providers={providers}
         providerFilter={providerFilter}
-        onFilter={setFilter}
-        onProvider={setProviderFilter}
+        onFilter={(value) => {
+          setFilter(value);
+          setView("jobs");
+          closeChat();
+        }}
+        onProvider={(value) => {
+          setProviderFilter(value);
+          setView("jobs");
+          closeChat();
+        }}
+        view={view}
+        pendingReviews={pendingReviews}
+        onReviews={() => {
+          setView("reviews");
+          closeChat();
+        }}
         onRefresh={() => void refresh()}
       />
 
@@ -169,6 +220,12 @@ export default function App() {
           running={counts.running ?? 0}
           total={all.length}
           connected={connected}
+          view={view}
+          pendingReviews={pendingReviews}
+          onView={(next) => {
+            setView(next);
+            closeChat();
+          }}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((open) => !open)}
         />
@@ -185,6 +242,15 @@ export default function App() {
               await api.continueJob(id, message);
               void refreshOne(id);
             }}
+          />
+        ) : view === "reviews" ? (
+          <ReviewView
+            summaries={reviews}
+            active={active}
+            now={now}
+            version={reviewVersion}
+            onOpenTranscript={(id) => setSelected(id)}
+            onDecided={() => void refreshReviews()}
           />
         ) : (
           <>

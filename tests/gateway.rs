@@ -726,6 +726,11 @@ async fn run_command_runs_inside_the_workspace() {
     });
     let result = execute(&tools, "run_command", json!({ "command": "echo hi> made-here.txt" })).await;
     assert!(dir.path().join("made-here.txt").exists(), "got: {result}");
+    // Quotes reach the program intact (cmd.exe on Windows, sh elsewhere).
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let command = format!(r#"{python} -c "import sys; print('a b' + sys.argv[1])" "c d""#);
+    let result = execute(&tools, "run_command", json!({ "command": command })).await;
+    assert!(result.starts_with("exit_code=0") && result.contains("a bc d"), "got: {result}");
 }
 
 #[tokio::test]

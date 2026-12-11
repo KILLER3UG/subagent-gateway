@@ -1,0 +1,38 @@
+//! Shared application state: settings, registry, store, event bus, job slots.
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Semaphore;
+
+use crate::config::Settings;
+use crate::events::EventBus;
+use crate::providers::ProviderRegistry;
+use crate::store::JobStore;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub settings: Arc<Settings>,
+    pub registry: Arc<ProviderRegistry>,
+    pub store: Arc<JobStore>,
+    pub bus: EventBus,
+    pub semaphore: Arc<Semaphore>,
+    pub running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl AppState {
+    pub fn new(settings: Settings) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&settings.data_dir)?;
+        let registry = ProviderRegistry::load(settings.data_dir.join("providers.json"));
+        let store = JobStore::open(&settings.data_dir.join("sessions.db"))?;
+        let semaphore = Arc::new(Semaphore::new(settings.max_parallel.max(1)));
+        Ok(Self {
+            settings: Arc::new(settings),
+            registry: Arc::new(registry),
+            store: Arc::new(store),
+            bus: EventBus::new(),
+            semaphore,
+            running: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+}

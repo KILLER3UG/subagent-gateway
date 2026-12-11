@@ -1,0 +1,7 @@
+# Added by cargo
+/target
+/data
+/ui/node_modules
+/ui/dist
+.env
+

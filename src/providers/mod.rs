@@ -1,0 +1,246 @@
+//! Provider registry: the list of providers and their models, stored in a JSON file.
+pub mod adapters;
+pub mod detect;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::RwLock;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+
+pub const PROTOCOL_AUTO: &str = "auto";
+pub const PROTOCOL_CLI: &str = "cli";
+
+fn default_protocol() -> String {
+    PROTOCOL_AUTO.to_string()
+}
+
+fn default_timeout() -> f64 {
+    120.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Provider {
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default = "default_protocol")]
+    pub protocol: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default = "default_timeout")]
+    pub timeout_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+impl Provider {
+    pub fn effective_protocol(&self) -> String {
+        if self.protocol != PROTOCOL_AUTO {
+            return self.protocol.clone();
+        }
+        self.detected_protocol
+            .clone()
+            .unwrap_or_else(|| PROTOCOL_AUTO.to_string())
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct ProviderFile {
+    #[serde(default)]
+    providers: Vec<Provider>,
+}
+
+pub struct ProviderRegistry {
+    path: PathBuf,
+    inner: RwLock<BTreeMap<String, Provider>>,
+}
+
+impl ProviderRegistry {
+    pub fn load(path: PathBuf) -> Self {
+        let providers = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<ProviderFile>(&text).ok())
+            .map(|file| file.providers)
+            .unwrap_or_default();
+        let map = providers
+            .into_iter()
+            .map(|provider| (provider.name.clone(), provider))
+            .collect();
+        Self {
+            path,
+            inner: RwLock::new(map),
+        }
+    }
+
+    pub fn list(&self) -> Vec<Provider> {
+        self.inner.read().unwrap().values().cloned().collect()
+    }
+
+    pub fn get(&self, name: &str) -> AppResult<Provider> {
+        self.inner
+            .read()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("unknown provider: {name}")))
+    }
+
+    pub fn upsert(&self, provider: Provider) -> AppResult<Provider> {
+        let mut map = self.inner.write().unwrap();
+        map.insert(provider.name.clone(), provider.clone());
+        self.save(&map)?;
+        Ok(provider)
+    }
+
+    pub fn update_detection(
+        &self,
+        name: &str,
+        protocol: Option<&str>,
+        discovered: Vec<String>,
+    ) -> AppResult<Provider> {
+        let mut map = self.inner.write().unwrap();
+        let provider = map
+            .get_mut(name)
+            .ok_or_else(|| AppError::NotFound(format!("unknown provider: {name}")))?;
+        if let Some(protocol) = protocol {
+            provider.detected_protocol = Some(protocol.to_string());
+        }
+        for model in discovered {
+            if !provider.models.contains(&model) {
+                provider.models.push(model);
+            }
+        }
+        if provider.default_model.is_none() {
+            provider.default_model = provider.models.first().cloned();
+        }
+        let out = provider.clone();
+        self.save(&map)?;
+        Ok(out)
+    }
+
+    pub fn delete(&self, name: &str) -> AppResult<()> {
+        let mut map = self.inner.write().unwrap();
+        if map.remove(name).is_none() {
+            return Err(AppError::NotFound(format!("unknown provider: {name}")));
+        }
+        self.save(&map)
+    }
+
+    /// Turn an optional (provider, model) pair into a concrete one.
+    pub fn resolve(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> AppResult<(Provider, String)> {
+        let providers = self.inner.read().unwrap().clone();
+
+        if let Some(name) = provider {
+            let p = providers
+                .get(name)
+                .ok_or_else(|| AppError::NotFound(format!("unknown provider: {name}")))?;
+            let model = model
+                .map(str::to_string)
+                .or_else(|| p.default_model.clone())
+                .or_else(|| p.models.first().cloned())
+                .or_else(|| (p.effective_protocol() == PROTOCOL_CLI).then(|| "cli".to_string()))
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!("provider {name} has no model configured"))
+                })?;
+            return Ok((p.clone(), model));
+        }
+
+        if let Some(model) = model {
+            if let Some((prefix, rest)) = model.split_once('/') {
+                if let Some(p) = providers.get(prefix) {
+                    return Ok((p.clone(), rest.to_string()));
+                }
+            }
+            let mut hits = Vec::new();
+            for p in providers.values() {
+                let mut served = p.models.clone();
+                if let Some(default) = &p.default_model {
+                    if !served.contains(default) {
+                        served.push(default.clone());
+                    }
+                }
+                if served.iter().any(|m| m == model) {
+                    hits.push(p);
+                }
+            }
+            match hits.len() {
+                1 => return Ok((hits[0].clone(), model.to_string())),
+                0 => {
+                    return Err(AppError::NotFound(format!(
+                        "no provider serves model: {model}"
+                    )))
+                }
+                _ => {
+                    let names = hits
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(AppError::BadRequest(format!(
+                        "model {model} is ambiguous; prefix it with a provider ({names})"
+                    )));
+                }
+            }
+        }
+
+        if providers.len() == 1 {
+            let p = providers.values().next().unwrap();
+            let model = p
+                .default_model
+                .clone()
+                .or_else(|| p.models.first().cloned())
+                .or_else(|| (p.effective_protocol() == PROTOCOL_CLI).then(|| "cli".to_string()))
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!("provider {} has no model configured", p.name))
+                })?;
+            return Ok((p.clone(), model));
+        }
+
+        Err(AppError::BadRequest(
+            "specify provider and/or model (see GET /providers)".into(),
+        ))
+    }
+
+    /// Hold the write lock across the whole read-modify-write, and retry the
+    /// replace: on Windows it fails with a sharing violation while a reader
+    /// has the destination open.
+    fn save(&self, map: &BTreeMap<String, Provider>) -> AppResult<()> {
+        let file = ProviderFile {
+            providers: map.values().cloned().collect(),
+        };
+        let json = serde_json::to_string_pretty(&file)?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        let mut last_error = None;
+        for _ in 0..10 {
+            match fs::rename(&tmp, &self.path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        Err(AppError::Internal(format!(
+            "could not save providers file: {}",
+            last_error.unwrap()
+        )))
+    }
+}

@@ -1,0 +1,137 @@
+//! CLI-agent provider: run an installed agent CLI headlessly.
+//!
+//! This is how a subscription (Claude Code, Codex, Gemini CLI) is used: the
+//! subagent is the official CLI itself, so the subscription is consumed
+//! through its own client instead of reusing its stored OAuth tokens.
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use async_trait::async_trait;
+use tokio::process::Command;
+
+use crate::messages::{Message, ModelReply, ToolSpec};
+use crate::providers::Provider;
+
+use super::{truncate, ProtocolAdapter, ProviderError};
+
+pub struct CliAgent;
+
+fn compose_prompt(messages: &[Message]) -> String {
+    let mut prompt = String::new();
+    for message in messages {
+        match message {
+            Message::System { content } => {
+                prompt.push_str("[system]\n");
+                prompt.push_str(content);
+                prompt.push('\n');
+            }
+            Message::User { content } => {
+                prompt.push_str("[user]\n");
+                prompt.push_str(content);
+                prompt.push('\n');
+            }
+            Message::Assistant { content, .. } => {
+                if !content.is_empty() {
+                    prompt.push_str("[assistant]\n");
+                    prompt.push_str(content);
+                    prompt.push('\n');
+                }
+            }
+            Message::Tool { name, content, .. } => {
+                prompt.push_str(&format!("[tool {name}]\n"));
+                prompt.push_str(&truncate(content, 4000));
+                prompt.push('\n');
+            }
+        }
+    }
+    prompt
+}
+
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        for candidate in [
+            dir.join(format!("{program}.cmd")),
+            dir.join(format!("{program}.bat")),
+            dir.join(format!("{program}.exe")),
+            dir.join(program),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[async_trait]
+impl ProtocolAdapter for CliAgent {
+    fn name(&self) -> &'static str {
+        "cli"
+    }
+
+    async fn complete(
+        &self,
+        provider: &Provider,
+        _model: &str,
+        messages: &[Message],
+        _tools: &[ToolSpec],
+        workspace: &Path,
+    ) -> Result<ModelReply, ProviderError> {
+        let command = provider
+            .command
+            .as_deref()
+            .filter(|command| !command.is_empty())
+            .ok_or_else(|| {
+                ProviderError::new("cli provider needs a `command` (program + fixed args)")
+            })?;
+        let prompt = compose_prompt(messages);
+        let program = command[0].as_str();
+
+        let mut cmd = if cfg!(windows) && Path::new(program).extension().is_none() {
+            match find_on_path(program) {
+                Some(found)
+                    if matches!(
+                        found.extension().and_then(|e| e.to_str()),
+                        Some("cmd") | Some("bat")
+                    ) =>
+                {
+                    // npm-style shims are .cmd files; cmd.exe is the only way to run them.
+                    let mut cmd = Command::new("cmd");
+                    cmd.arg("/C").arg(found);
+                    cmd
+                }
+                Some(found) => Command::new(found),
+                None => Command::new(program),
+            }
+        } else {
+            Command::new(program)
+        };
+
+        cmd.args(&command[1..])
+            .arg(&prompt)
+            .current_dir(workspace)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let output = cmd
+            .output()
+            .await
+            .map_err(|error| ProviderError::new(format!("could not run {program}: {error}")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(ProviderError::new(format!(
+                "cli exited with {}: {}",
+                output.status,
+                truncate(&stderr, 800)
+            )));
+        }
+        Ok(ModelReply {
+            text: stdout.trim().to_string(),
+            tool_calls: Vec::new(),
+            usage: None,
+        })
+    }
+}

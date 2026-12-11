@@ -1,0 +1,54 @@
+{
+  "providers": [
+    {
+      "name": "lmstudio",
+      "base_url": "http://localhost:1234/v1",
+      "protocol": "auto",
+      "timeout_s": 120.0
+    },
+    {
+      "name": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key": "$OPENAI_API_KEY",
+      "protocol": "auto"
+    },
+    {
+      "name": "anthropic",
+      "base_url": "https://api.anthropic.com/v1",
+      "api_key": "$ANTHROPIC_API_KEY",
+      "protocol": "anthropic",
+      "models": ["claude-sonnet-4-5"],
+      "default_model": "claude-sonnet-4-5",
+      "max_tokens": 8192
+    },
+    {
+      "name": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "api_key": "$GEMINI_API_KEY",
+      "protocol": "gemini",
+      "models": ["gemini-2.5-flash"],
+      "default_model": "gemini-2.5-flash"
+    },
+    {
+      "name": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "api_key": "$OPENROUTER_API_KEY",
+      "protocol": "auto"
+    },
+    {
+      "name": "claude-sub",
+      "protocol": "cli",
+      "command": ["claude", "-p"]
+    },
+    {
+      "name": "codex-sub",
+      "protocol": "cli",
+      "command": ["codex", "exec"]
+    },
+    {
+      "name": "gemini-sub",
+      "protocol": "cli",
+      "command": ["gemini", "-p"]
+    }
+  ]
+}

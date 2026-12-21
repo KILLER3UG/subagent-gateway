@@ -497,7 +497,8 @@ async fn run_task(state: &AppState, body: JobRequest) -> JobRow {
 #[tokio::test]
 async fn detects_chat_when_every_route_exists() {
     let url = start_fake(make_fake_app(true, true, true, true)).await;
-    let state = make_state(TempDir::new().unwrap().path());
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
     let provider = add_provider(&state, "fake", &format!("{url}/v1"), "auto", &["model-a"]);
     assert_eq!(detect_protocol(&provider).await.as_deref(), Some("openai_chat"));
 }
@@ -505,7 +506,8 @@ async fn detects_chat_when_every_route_exists() {
 #[tokio::test]
 async fn detects_responses_when_chat_is_missing() {
     let url = start_fake(make_fake_app(false, true, false, false)).await;
-    let state = make_state(TempDir::new().unwrap().path());
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
     let provider = add_provider(&state, "fake", &format!("{url}/v1"), "auto", &["model-a"]);
     assert_eq!(
         detect_protocol(&provider).await.as_deref(),
@@ -516,7 +518,8 @@ async fn detects_responses_when_chat_is_missing() {
 #[tokio::test]
 async fn detects_anthropic_when_only_messages_exist() {
     let url = start_fake(make_fake_app(false, false, true, false)).await;
-    let state = make_state(TempDir::new().unwrap().path());
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
     let provider = add_provider(&state, "fake", &format!("{url}/v1"), "auto", &["model-a"]);
     assert_eq!(detect_protocol(&provider).await.as_deref(), Some("anthropic"));
 }
@@ -524,7 +527,8 @@ async fn detects_anthropic_when_only_messages_exist() {
 #[tokio::test]
 async fn detects_gemini_from_its_models_listing() {
     let url = start_fake(make_fake_app(false, false, false, true)).await;
-    let state = make_state(TempDir::new().unwrap().path());
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
     let provider = add_provider(&state, "fake", &format!("{url}/v1beta"), "auto", &[]);
     assert_eq!(detect_protocol(&provider).await.as_deref(), Some("gemini"));
 }

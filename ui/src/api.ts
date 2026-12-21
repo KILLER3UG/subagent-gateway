@@ -7,6 +7,9 @@ import type {
   Provider,
   ProviderInput,
   ReviewSummary,
+  Skill,
+  SkillInfo,
+  SkillInput,
 } from "./types";
 
 const TOKEN_KEY = "subagent_token";
@@ -129,6 +132,17 @@ export const api = {
     }
     return response.json();
   },
+  /** The live guide other harnesses paste in: `skill` (SKILL.md), `agents` (AGENTS.md) or `prompt`. */
+  skill: async (format: "skill" | "agents" | "prompt"): Promise<string> => {
+    const response = await fetch(`/skill?format=${format}`, { headers: headers() });
+    if (!response.ok) throw await failure(response);
+    return response.text();
+  },
+  /** The saved skill library jobs can name in `skills`. */
+  skills: () => get<SkillInfo[]>("/skills"),
+  getSkill: (name: string) => get<Skill>(`/skills/${encodeURIComponent(name)}`),
+  saveSkill: (input: SkillInput) => send<SkillInfo>("POST", "/skills", input),
+  deleteSkill: (name: string) => send<unknown>("DELETE", `/skills/${encodeURIComponent(name)}`),
   // EventSource cannot send headers, so the token rides as a query param on SSE routes.
   eventUrl: () => {
     const value = getToken();

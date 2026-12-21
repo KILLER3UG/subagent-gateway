@@ -117,6 +117,15 @@ export default function JobCard({ job, now, onOpen }: Props) {
       </div>
 
       <footer className="card-foot">
+        {job.skills && job.skills.length > 0 && (
+          <div className="skill-chips" aria-label="Skills">
+            {job.skills.map((skill) => (
+              <span key={skill.name} className="skill-chip" title={skill.description}>
+                {skill.name}
+              </span>
+            ))}
+          </div>
+        )}
         <div className="card-model">
           <span className="provider-tag">{job.provider}</span>
           <span className="model-name">{job.model}</span>

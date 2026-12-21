@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
+use crate::secrets::{self, SecretBackend};
 
 pub const PROTOCOL_AUTO: &str = "auto";
 pub const PROTOCOL_CLI: &str = "cli";
@@ -32,9 +33,15 @@ pub struct Provider {
     pub name: String,
     #[serde(default)]
     pub base_url: String,
-    /// The key itself, or a `$ENV_VAR` reference to it. Prefer `api_key_env`.
+    /// A `$ENV_VAR` reference to the key. A pasted key passes through here
+    /// only until it is saved: the registry then moves it to the secret store
+    /// (`api_key_ref`), except on platforms without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Where the pasted key is kept, e.g. `keyring:subagent-gateway/openai/1a2b3c4d5e6f`
+    /// for Windows Credential Manager. Never the key itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_ref: Option<String>,
     /// Name of the environment variable that holds the key: keeps it out of this file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
@@ -69,6 +76,13 @@ impl Provider {
     pub fn timeout(&self) -> f64 {
         self.timeout_s.unwrap_or(DEFAULT_TIMEOUT_S)
     }
+
+    /// The key itself when `api_key` holds one (not a `$ENV_VAR` reference).
+    pub fn plain_key(&self) -> Option<&str> {
+        self.api_key
+            .as_deref()
+            .filter(|key| !key.is_empty() && !key.starts_with('$'))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -79,11 +93,13 @@ struct ProviderFile {
 
 pub struct ProviderRegistry {
     path: PathBuf,
+    /// Where pasted keys go when a provider is saved.
+    secrets: SecretBackend,
     inner: RwLock<BTreeMap<String, Provider>>,
 }
 
 impl ProviderRegistry {
-    pub fn load(path: PathBuf) -> AppResult<Self> {
+    pub fn load(path: PathBuf, secrets: SecretBackend) -> AppResult<Self> {
         let providers = if path.exists() {
             let text = fs::read_to_string(&path).map_err(|error| {
                 AppError::Internal(format!("could not read {}: {error}", path.display()))
@@ -110,15 +126,6 @@ impl ProviderRegistry {
                     );
                     provider.timeout_s = None;
                 }
-                if adapters::key_source(&provider).as_deref() == Some("file") {
-                    tracing::warn!(
-                        "provider {}: its API key is stored in plain text in {}. Move it to an \
-                         environment variable and register the provider with \
-                         \"api_key_env\": \"VAR_NAME\"",
-                        provider.name,
-                        path.display()
-                    );
-                }
                 provider
             })
             .collect();
@@ -126,10 +133,104 @@ impl ProviderRegistry {
             .into_iter()
             .map(|provider| (provider.name.clone(), provider))
             .collect();
-        Ok(Self {
+        let registry = Self {
             path,
+            secrets,
             inner: RwLock::new(map),
-        })
+        };
+        registry.secure_plain_keys();
+        Ok(registry)
+    }
+
+    /// Move keys that an older version (or a hand edit) left in plain text
+    /// into the secret store, and rewrite the file without them. Where that is
+    /// not possible the key keeps working from the file, with a warning.
+    fn secure_plain_keys(&self) {
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = map.clone();
+        let mut stored = Vec::new();
+        let mut replaced = Vec::new();
+        for provider in next.values_mut() {
+            if provider.plain_key().is_none() {
+                continue;
+            }
+            let old_ref = provider.api_key_ref.clone();
+            match self.secure(provider) {
+                Ok(Some(reference)) => {
+                    stored.push(reference);
+                    replaced.extend(old_ref);
+                }
+                Ok(None) => tracing::warn!(
+                    "provider {}: its API key is stored in plain text in {}: this platform has no \
+                     supported secure key store. Prefer an environment variable: register the \
+                     provider with \"api_key_env\": \"VAR_NAME\"",
+                    provider.name,
+                    self.path.display()
+                ),
+                Err(error) => tracing::warn!(
+                    "provider {}: its API key is still in plain text in {}: {error}",
+                    provider.name,
+                    self.path.display()
+                ),
+            }
+        }
+        if stored.is_empty() {
+            return;
+        }
+        match self.save(&next) {
+            Ok(()) => {
+                *map = next;
+                for reference in replaced {
+                    forget_secret(&reference);
+                }
+                tracing::info!(
+                    "moved {} plain-text API key(s) from {} to {}",
+                    stored.len(),
+                    self.path.display(),
+                    secrets::store_label(&stored[0])
+                );
+            }
+            Err(error) => {
+                for reference in stored {
+                    forget_secret(&reference);
+                }
+                tracing::warn!(
+                    "could not rewrite {} without its plain-text API keys: {error}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    /// Put a pasted key into the secret store and keep only its reference.
+    /// Returns the new reference; `None` when there was no pasted key, or the
+    /// platform has no secure store (the key then stays in the file).
+    fn secure(&self, provider: &mut Provider) -> AppResult<Option<String>> {
+        let Some(key) = provider.plain_key() else {
+            return Ok(None);
+        };
+        match secrets::store(self.secrets, &provider.name, key) {
+            Ok(Some(reference)) => {
+                provider.api_key = None;
+                provider.api_key_ref = Some(reference.clone());
+                Ok(Some(reference))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(AppError::Internal(format!(
+                "could not save the API key for provider {}: {error}",
+                provider.name
+            ))),
+        }
+    }
+
+    /// Whether pasted keys are kept out of `providers.json`.
+    pub fn stores_keys_securely(&self) -> bool {
+        self.secrets.is_secure()
+    }
+
+    /// Where pasted keys go, in words; `None` when they stay in the file.
+    pub fn key_store(&self) -> Option<&'static str> {
+        self.secrets.label()
     }
 
     /// Environment variable names holding provider API keys, so subagent shell
@@ -166,12 +267,34 @@ impl ProviderRegistry {
             .ok_or_else(|| AppError::NotFound(format!("unknown provider: {name}")))
     }
 
-    pub fn upsert(&self, provider: Provider) -> AppResult<Provider> {
+    /// Save a provider. A pasted key in `api_key` goes to the secret store
+    /// first, so the file only ever holds its reference; a key the provider
+    /// no longer uses is removed from the store once the file is saved.
+    pub fn upsert(&self, mut provider: Provider) -> AppResult<Provider> {
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let current = map.get(&provider.name);
+        let old_ref = current.and_then(|existing| existing.api_key_ref.clone());
+        // A save that kept the key it read earlier (an API upsert waits on
+        // network probes before it gets here) may carry a reference another
+        // save has since replaced or deleted. Keep whatever key is current.
+        if provider.api_key_ref.is_some() && provider.api_key_ref != old_ref {
+            provider.api_key_ref = old_ref.clone();
+            provider.api_key_env = current.and_then(|existing| existing.api_key_env.clone());
+            provider.api_key = current.and_then(|existing| existing.api_key.clone());
+        }
+        let new_ref = self.secure(&mut provider)?;
         let mut next = map.clone();
         next.insert(provider.name.clone(), provider.clone());
-        self.save(&next)?;
+        if let Err(error) = self.save(&next) {
+            if let Some(reference) = new_ref {
+                forget_secret(&reference);
+            }
+            return Err(error);
+        }
         *map = next;
+        if let Some(old) = old_ref.filter(|old| provider.api_key_ref.as_ref() != Some(old)) {
+            forget_secret(&old);
+        }
         Ok(provider)
     }
 
@@ -230,9 +353,12 @@ impl ProviderRegistry {
             return Err(AppError::NotFound(format!("unknown provider: {name}")));
         }
         let mut next = map.clone();
-        next.remove(name);
+        let removed = next.remove(name);
         self.save(&next)?;
         *map = next;
+        if let Some(reference) = removed.and_then(|provider| provider.api_key_ref) {
+            forget_secret(&reference);
+        }
         Ok(())
     }
 
@@ -339,5 +465,16 @@ impl ProviderRegistry {
             "could not save providers file: {}",
             last_error.unwrap()
         )))
+    }
+}
+
+/// Remove a key the registry no longer refers to. A failure is logged, not
+/// returned: the provider change it follows has already been saved.
+fn forget_secret(reference: &str) {
+    if let Err(error) = secrets::delete(reference) {
+        tracing::warn!(
+            "could not remove an unused API key from {}: {error}",
+            secrets::store_label(reference)
+        );
     }
 }

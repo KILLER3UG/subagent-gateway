@@ -89,7 +89,8 @@ The response shows what was detected (`detected_protocol`, `models`). Now delega
 target/release/subagent run --workspace C:/Dev/my-repo "find why the tests fail and fix it"
 ```
 
-Or use the CLI on your PATH (`cargo install --path .` installs both `subagent` and `subagent-gateway`).
+Or use the CLI on your PATH (`cargo install --path .` installs `subagent`, `subagent-gateway`
+and `subagent-app`, the dashboard window; that one only works on Windows so far).
 
 ### Windows system tray launcher
 
@@ -101,8 +102,40 @@ light/dark theme and has: status, Open dashboard, Review queue, Settings…, a P
 (each provider's health and default model), Start/Stop/Restart, Copy MCP config, Open log,
 **Start with Windows**, and Quit. Stop only stops the gateway on the tray's own port.
 
+The dashboard opens in its own app window (see below): clicking the icon, the menu rows and the
+notifications all go there. Without `subagent-app` installed the tray falls back to the browser.
+
 To check the menu's look without starting anything, render it to a PNG:
 `powershell -File scripts\subagent_gateway_tray.ps1 -PreviewPath menu.png -PreviewTheme dark`.
+To open the dashboard window on a page exactly as the menu does, then exit:
+`powershell -File scripts\subagent_gateway_tray.ps1 -Open reviews`.
+
+### Dashboard app window (Windows)
+
+`subagent-app` shows the dashboard as a desktop app rather than a browser tab: its own window and
+taskbar entry with the diamond icon, a dark title bar, no address bar or tabs. It is a small
+native shell on WebView2 (built into Windows 11) using `tao` and `wry`, the window and webview
+layers Tauri is built on. The gateway stays headless; the window only loads its local URL.
+
+```powershell
+subagent-app                       # open the dashboard, or bring the open window forward as it is
+subagent-app reviews               # ...on the review queue
+subagent-app settings/providers    # ...on Settings > Providers (also: jobs, settings/gateway, settings/connect)
+subagent dashboard [PAGE]          # the same from the CLI (--browser for a browser tab)
+```
+
+- **One window per gateway.** Opening it again focuses the open window (restoring it if
+  minimized) and, when a page is named, moves it there; with no page it leaves the window as it
+  is, so nothing half-edited is lost. A gateway on another `--url` gets its own window.
+- **Remembers its place.** Size, position and maximized state are saved in
+  `%LOCALAPPDATA%\SubagentGateway\window.json`, and reused only if that spot is still on a screen.
+- **Token.** With `GATEWAY_TOKEN` (or `SUBAGENT_TOKEN`) set, the window passes it to the dashboard
+  once, which stores it; the tray hands its token over in the environment, not the command line.
+- **Gateway not running yet?** The window shows a waiting screen and connects when it starts.
+- Links to other sites, and any link that asks for a new window, open in your default browser.
+  The window loads the gateway at its root, so a `--url` with a path prefix (behind a reverse
+  proxy) needs `subagent dashboard --browser`. The WebView2 profile lives in
+  `%LOCALAPPDATA%\SubagentGateway\WebView2`.
 
 ### Settings in the dashboard
 
@@ -172,14 +205,23 @@ Exposed MCP tools:
 
 ## Registering providers
 
-Anything that speaks an OpenAI-style, Anthropic or Gemini API works. Keep keys out of
-`providers.json`: name the environment variable that holds the key with `api_key_env` (or use a
-`$ENV_VAR` reference in `api_key`). The variable is read when a job runs, so it can live in the
-gateway's `.env` file; if it is unset, the job fails with a message naming it. Keys stored in
-plain text still work, but `GET /providers`, `subagent providers` and the startup log flag them.
+Anything that speaks an OpenAI-style, Anthropic or Gemini API works. Adding one takes its base URL
+and its key: paste the key in the dashboard, or pass it as `api_key` (API, MCP) or with
+`--api-key-stdin` (CLI).
 
-To move an existing plain-text key, put it in `.env` (e.g. `SUBQ_API_KEY=...`), restart the
-gateway, and re-register with just the variable name - the stored copy is removed:
+**Where pasted keys go.** On Windows the gateway keeps a pasted key in Windows Credential Manager
+(a generic credential named `subagent-gateway/<provider>/<id>`), and `providers.json` holds only a
+reference to it (`"api_key_ref": "keyring:..."`). The key is never sent back by the API, the CLI or
+MCP. Replacing the key, switching to an environment variable or deleting the provider removes the
+stored credential. Keys an older version left in plain text move to Credential Manager the next
+time the gateway starts. On other systems there is no supported store yet: a pasted key stays in
+`providers.json` in plain text, and `GET /providers`, `subagent providers` and the startup log
+flag it.
+
+**Environment variables** suit servers and CI: name the variable with `api_key_env` (or use a
+`$ENV_VAR` reference in `api_key`). The variable is read when a job runs, so it can live in the
+gateway's `.env` file; if it is unset, the job fails with a message naming it. Re-registering with
+just the variable name removes a stored key:
 
 ```bash
 curl -X POST localhost:8077/providers -H "Content-Type: application/json" \
@@ -287,7 +329,7 @@ subagent reject <ID> <NOTE> --key <KEY> [--retry [--detach]]
 subagent cancel <ID>              stop a running subagent
 subagent providers               registered providers
 subagent models                  every available provider/model
-subagent dashboard               open the dashboard
+subagent dashboard [PAGE]        open the dashboard (its own window on Windows; --browser for a tab)
 ```
 
 `subagent run` prints only the final answer on stdout (exit 0), so a harness can capture it
@@ -338,6 +380,43 @@ start with --detach and collect the result with `subagent wait <id> --timeout 30
 Codex CLI and Gemini CLI work the same way through their shell tools, or connect directly via
 the built-in MCP server (`subagent mcp`).
 
+## Passing skills to subagents
+
+A harness can hand its subagents skills: `SKILL.md`-style instructions for a kind of work (a
+review checklist, a house style, a release process). They work on every provider and model.
+
+```bash
+# Pass a skill file or folder: the CLI reads it and sends the text with the job.
+subagent run "Review the diff in this repo" --workspace . --skill ./skills/code-review
+
+# Or save it once in the gateway's library and pass it by name from anywhere.
+subagent skill add ./skills/code-review     # name and description from the frontmatter
+subagent skill list
+subagent run "Review the diff" --skill code-review --skill ./notes/style.md
+subagent skill show code-review
+subagent skill rm code-review
+```
+
+A bare word is always a saved skill's name; a value with a `/` or `\` or ending in `.md` is a path
+(write `./code-review` for a folder in the current directory). Over MCP, `run_subagent` takes
+`skills: ["code-review", {"path": "C:/skills/qa"}, {"name": "...", "content": "..."}]`; the MCP
+server reads `{path}` on your computer. `list_skills`, `add_skill`, `get_skill` and `delete_skill`
+manage the library, and the dashboard has the same list under **Settings → Skills**.
+
+How the subagent gets them:
+
+- **Models that call tools** see each skill's name and description in the system prompt and read
+  the full text with a `load_skill` tool when the task matches, as Agent Skills do.
+- **`cli` providers, and jobs with `tools: []`,** get each skill's full text in the prompt instead.
+  Use `--tools ""` for a model that cannot call tools.
+
+Limits: 16 skills per job, 64 KiB each, 256 KiB in all; names are 1-64 lowercase letters, digits,
+`-`, `_` or `.`; descriptions at most 1024 characters. Bad or unknown skills refuse the job with a
+400 before anything runs. A job keeps its own copy, so `subagent send` continues it with the same
+skills even after the library copy changes or is removed. `subagent show <id>` and the dashboard list
+the skills each job had. Skills are instructions only: they add no tool and widen no permission.
+The gateway never reads a path it is given; the library lives in `<data dir>/skills/`.
+
 ## API
 
 | Method | Path | Meaning |
@@ -349,7 +428,9 @@ the built-in MCP server (`subagent mcp`).
 | POST | `/providers/probe` | try a provider without saving it `{name?, base_url?, api_key?, api_key_env?, protocol?, command?}`: `{ok, detected_protocol, models, message}`; `name` reuses a saved provider's key |
 | GET/PATCH | `/settings` | runtime settings with their env lock and restart state; PATCH `{key: value}` (`null` resets) |
 | GET | `/models` | flat list of provider/models |
-| POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, max_turns?, timeout_s?, label?}`; the reply's `review_key` is needed to review it, and `warnings` lists other jobs in the same folder |
+| GET/POST | `/skills` | list saved skills / save one `{content, name?, description?}` (201 new, 200 replaced) |
+| GET/DELETE | `/skills/{name}` | one saved skill with its text / remove it |
+| POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, skills?, max_turns?, timeout_s?, label?}` (`skills`: saved names or `{name?, description?, content}`); the reply's `review_key` is needed to review it, and `warnings` lists other jobs in the same folder |
 | GET | `/jobs?status=&limit=` | list jobs |
 | GET | `/jobs/{id}` | job detail: transcript + events |
 | POST | `/jobs/{id}/cancel` | ask a running job to stop |
@@ -402,6 +483,7 @@ value is now read as "use the gateway default". Set any other value to pin a pro
 src/
   main.rs                server entry
   bin/subagent.rs        CLI client + `subagent mcp` entry
+  bin/subagent-app/      Windows dashboard window (tao + wry / WebView2)
   mcp.rs                 native stdio MCP server + reusable HTTP client
   config.rs              env-driven settings
   dto.rs                 API request/response shapes

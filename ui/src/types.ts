@@ -18,6 +18,8 @@ export interface Job {
   started_at: string | null;
   finished_at: string | null;
   review: ReviewState | null;
+  /** Skills the harness passed to this job (names and descriptions, not their text). */
+  skills?: SkillInfo[];
 }
 
 export type ReviewState = "pending" | "accepted" | "rejected";
@@ -97,6 +99,8 @@ export interface GatewaySettings {
   providers_file: string;
   settings_file: string;
   token_required: boolean;
+  /** Where a pasted provider key is kept; null when it stays in providers.json in plain text. */
+  key_store: string | null;
   fields: SettingField[];
 }
 
@@ -168,4 +172,29 @@ export interface ReviewSummary {
   commands: number;
   failing_commands: number;
   concerns: string[];
+}
+
+// Skills a harness passes to subagents (src/skills.rs, src/api/skills.rs).
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  bytes: number;
+  /** On a job: `library` or `inline`. */
+  source?: string;
+  /** In the saved library: when it last changed. */
+  updated_at?: string;
+}
+
+export interface Skill {
+  name: string;
+  description: string;
+  content: string;
+}
+
+/** Body for POST /skills: name and description default to the frontmatter. */
+export interface SkillInput {
+  name?: string;
+  description?: string;
+  content: string;
 }

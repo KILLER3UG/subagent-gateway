@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use crate::dto::{nullable, ProviderIn, ProviderOut};
 use crate::error::{AppError, AppResult};
-use crate::providers::adapters::{api_key, key_source};
+use crate::providers::adapters::{api_key, is_env_name, key_source, NOT_A_VARIABLE_NAME};
 use crate::providers::detect::{detect_protocol, discover_models, models_json_checked, parse_models};
 use crate::providers::Provider;
 use crate::state::AppState;
@@ -22,13 +22,18 @@ const VALID_PROTOCOLS: &[&str] = &[
     "cli",
 ];
 
-fn provider_out(provider: &Provider) -> ProviderOut {
+fn provider_out(state: &AppState, provider: &Provider) -> ProviderOut {
     let api_key_source = key_source(provider);
     let api_key_warning = match (api_key_source.as_deref(), api_key(provider)) {
         (_, Err(error)) => Some(error.to_string()),
+        (Some("file"), _) if state.registry.stores_keys_securely() => Some(
+            "the API key is stored in plain text in providers.json, and moving it to Windows \
+             Credential Manager failed; paste it again"
+                .to_string(),
+        ),
         (Some("file"), _) => Some(
-            "the API key is stored in plain text in providers.json; set it in an environment \
-             variable and re-register the provider with \"api_key_env\": \"VAR_NAME\""
+            "the API key is stored in plain text in providers.json: this system has no supported \
+             secure key store. Prefer an environment variable (\"api_key_env\": \"VAR_NAME\")"
                 .to_string(),
         ),
         _ => None,
@@ -76,6 +81,13 @@ fn validate(provider: &Provider, allow_cli: bool) -> AppResult<()> {
             "provider name cannot contain slashes, whitespace, or control characters".into(),
         ));
     }
+    if provider
+        .api_key_env
+        .as_deref()
+        .is_some_and(|name| !is_env_name(name))
+    {
+        return Err(AppError::BadRequest(NOT_A_VARIABLE_NAME.into()));
+    }
     if !VALID_PROTOCOLS.contains(&provider.protocol.as_str()) {
         return Err(AppError::BadRequest(format!(
             "unknown protocol '{}': expected one of {}",
@@ -113,7 +125,7 @@ fn validate(provider: &Provider, allow_cli: bool) -> AppResult<()> {
 }
 
 pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<ProviderOut>>> {
-    Ok(Json(state.registry.list().iter().map(provider_out).collect()))
+    Ok(Json(state.registry.list().iter().map(|p| provider_out(&state, p)).collect()))
 }
 
 pub async fn get_one(
@@ -121,7 +133,7 @@ pub async fn get_one(
     Path(name): Path<String>,
 ) -> AppResult<Json<ProviderOut>> {
     let provider = state.registry.get(&name)?;
-    Ok(Json(provider_out(&provider)))
+    Ok(Json(provider_out(&state, &provider)))
 }
 
 async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> AppResult<ProviderOut> {
@@ -131,9 +143,13 @@ async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> A
         .clone()
         .or_else(|| existing.as_ref().map(|p| p.base_url.clone()))
         .unwrap_or_default();
+    let same_url = |a: &str, b: &str| a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/');
     let base_url_changed = existing
         .as_ref()
-        .is_some_and(|p| p.base_url != new_base_url);
+        .is_some_and(|p| !same_url(&p.base_url, &new_base_url));
+    // A saved key goes only to the URL it was saved for, as in a probe: a new
+    // URL must name its key, or the provider is saved with none.
+    let existing_key = existing.as_ref().filter(|_| !base_url_changed);
 
     let models = match body.models {
         Some(models) => models,
@@ -152,17 +168,22 @@ async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> A
     let mut provider = Provider {
         name: body.name,
         base_url: new_base_url,
-        // A new env reference replaces a stored key, so the plain-text copy is dropped.
+        // A new key or env reference replaces the stored key; the registry
+        // moves a pasted key to the secret store and drops the old one.
         api_key: match (&body.api_key, &body.api_key_env) {
             (Some(key), _) => Some(key.clone()).filter(|key| !key.is_empty()),
             (None, Some(_)) => None,
-            (None, None) => existing.as_ref().and_then(|p| p.api_key.clone()),
+            (None, None) => existing_key.and_then(|p| p.api_key.clone()),
+        },
+        api_key_ref: match (&body.api_key, &body.api_key_env) {
+            (None, None) => existing_key.and_then(|p| p.api_key_ref.clone()),
+            _ => None,
         },
         api_key_env: match body.api_key_env {
             Some(name) => Some(name.trim().trim_start_matches('$').to_string())
                 .filter(|name| !name.is_empty()),
             None if body.api_key.is_some() => None,
-            None => existing.as_ref().and_then(|p| p.api_key_env.clone()),
+            None => existing_key.and_then(|p| p.api_key_env.clone()),
         },
         protocol: body
             .protocol
@@ -204,7 +225,7 @@ async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> A
     }
     validate(&provider, allow_cli)?;
     let provider = state.registry.upsert(provider)?;
-    Ok(provider_out(&provider))
+    Ok(provider_out(state, &provider))
 }
 
 pub async fn upsert(
@@ -283,7 +304,7 @@ pub async fn detect_one(
         discovered,
         replace,
     )?;
-    Ok(Json(provider_out(&provider)))
+    Ok(Json(provider_out(&state, &provider)))
 }
 
 pub async fn models(State(state): State<AppState>) -> Json<Vec<Value>> {
@@ -363,6 +384,7 @@ pub async fn probe(
         name: body.name.clone().unwrap_or_else(|| "probe".into()),
         base_url: String::new(),
         api_key: None,
+        api_key_ref: None,
         api_key_env: None,
         protocol: "auto".into(),
         models: Vec::new(),
@@ -379,6 +401,7 @@ pub async fn probe(
             // new URL must name its key itself, so it cannot ship one elsewhere.
             provider.detected_protocol = None;
             provider.api_key = None;
+            provider.api_key_ref = None;
             provider.api_key_env = None;
         }
         provider.base_url = url;
@@ -387,14 +410,29 @@ pub async fn probe(
         // An empty key means "no key", as when saving.
         (Some(key), _) if key.is_empty() => {
             provider.api_key = None;
+            provider.api_key_ref = None;
             provider.api_key_env = None;
         }
         (Some(key), _) => {
+            if let Some(reference) = key.strip_prefix('$') {
+                let env = reference.trim_start_matches('{').trim_end_matches('}');
+                if !is_env_name(env) || !probe_may_read_env(&state, env) {
+                    return Err(AppError::BadRequest(
+                        "Test reads only variables named *_API_KEY or ones a saved provider uses. \
+                         Rename it, or save the provider to use it."
+                            .into(),
+                    ));
+                }
+            }
             provider.api_key = Some(key);
+            provider.api_key_ref = None;
             provider.api_key_env = None;
         }
         (None, Some(env)) if !env.trim().is_empty() => {
             let env = env.trim().trim_start_matches('$').to_string();
+            if !is_env_name(&env) {
+                return Err(AppError::BadRequest(NOT_A_VARIABLE_NAME.into()));
+            }
             if !probe_may_read_env(&state, &env) {
                 return Err(AppError::BadRequest(format!(
                     "Test reads only variables named *_API_KEY or ones a saved provider uses; \
@@ -402,6 +440,7 @@ pub async fn probe(
                 )));
             }
             provider.api_key = None;
+            provider.api_key_ref = None;
             provider.api_key_env = Some(env);
         }
         _ => {}

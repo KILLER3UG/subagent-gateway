@@ -604,6 +604,9 @@
 .st-help-warn {
   color: #fbbf24;
 }
+.st-help-good {
+  color: #86efac;
+}
 .st-field input,
 .st-field select,
 .st-add-model input,
@@ -1065,5 +1068,97 @@
   }
   .st-modal-foot > .st-mono-muted {
     display: none;
+  }
+}
+
+/* copy-the-skill card (Connect agents) */
+.st-skill-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+.st-skill-hero h3 {
+  margin: 0 0 4px;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+.st-skill-hero .st-sub {
+  max-width: 560px;
+}
+.st-skill-copy {
+  flex: none;
+  height: 40px;
+  padding: 0 20px;
+  font-size: 14px;
+}
+.st-skill-more summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-2);
+  user-select: none;
+}
+.st-skill-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+.st-skill-preview {
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Settings → Skills: the saved skill library (SkillsPanel.tsx). */
+.st-lib-row {
+  align-items: flex-start;
+}
+.st-lib-text {
+  margin: 10px 0 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid #2a2a2f;
+  background: #0b0b0c;
+  color: var(--text-2);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.st-lib-fields {
+  display: grid;
+  grid-template-columns: 1fr 2fr;
+  gap: 14px;
+}
+.st-lib-input {
+  min-height: 180px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #2a2a2f;
+  background: #0b0b0c;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+.st-lib-input:focus {
+  border-color: #4b5563;
+}
+.st-lib-add .st-row-gap {
+  justify-content: flex-end;
+}
+@media (max-width: 720px) {
+  .st-lib-fields {
+    grid-template-columns: 1fr;
   }
 }

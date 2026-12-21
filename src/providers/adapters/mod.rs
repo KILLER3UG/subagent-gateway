@@ -130,10 +130,31 @@ pub fn expand_env(input: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Where a provider's API key comes from, for display. Never the key itself.
+/// A plausible environment variable name: letters, digits and underscores,
+/// not starting with a digit. A pasted key (`sk-proj-...`) never is one, so a
+/// value that fails this is never shown back: it may be a secret.
+pub fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Shown instead of a variable name that is not one.
+pub const NOT_A_VARIABLE_NAME: &str = "the API key setting holds something that is not a variable name, most likely the key itself. Re-enter it under \"Paste key\" (or pass it as api_key), and put only a name such as OPENAI_API_KEY in the variable field";
+
+/// Where a provider's API key comes from, for display. Never the key itself:
+/// `env:NAME`, `keyring` (Windows Credential Manager), or `file` (plain text).
 pub fn key_source(provider: &Provider) -> Option<String> {
     if let Some(name) = &provider.api_key_env {
+        if !is_env_name(name) {
+            return Some("env:(not a variable name)".to_string());
+        }
         return Some(format!("env:{name}"));
+    }
+    if let Some(reference) = provider.api_key_ref.as_deref().filter(|r| !r.is_empty()) {
+        return Some(crate::secrets::source_name(reference).to_string());
     }
     let raw = provider.api_key.as_deref().filter(|key| !key.is_empty())?;
     Some(match raw.strip_prefix('$') {
@@ -153,10 +174,21 @@ pub fn api_key(provider: &Provider) -> Result<Option<String>, ProviderError> {
         ))
     };
     if let Some(name) = provider.api_key_env.as_deref().filter(|name| !name.is_empty()) {
+        if !is_env_name(name) {
+            return Err(ProviderError::new(format!(
+                "provider {}: {NOT_A_VARIABLE_NAME}",
+                provider.name
+            )));
+        }
         return match std::env::var(name) {
             Ok(value) if !value.is_empty() => Ok(Some(value)),
             _ => Err(missing(name)),
         };
+    }
+    if let Some(reference) = provider.api_key_ref.as_deref().filter(|r| !r.is_empty()) {
+        return crate::secrets::read(reference)
+            .map(Some)
+            .map_err(|error| ProviderError::new(format!("provider {}: {error}", provider.name)));
     }
     match provider.api_key.as_deref().filter(|key| !key.is_empty()) {
         None => Ok(None),

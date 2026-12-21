@@ -10,6 +10,7 @@ use crate::config::Settings;
 use crate::events::EventBus;
 use crate::prefs::{Prefs, Tunables};
 use crate::providers::ProviderRegistry;
+use crate::skills::SkillLibrary;
 use crate::store::JobStore;
 
 #[derive(Clone)]
@@ -19,6 +20,8 @@ pub struct AppState {
     pub prefs: Arc<Prefs>,
     pub registry: Arc<ProviderRegistry>,
     pub store: Arc<JobStore>,
+    /// Skills saved once and passed to jobs by name.
+    pub skills: Arc<SkillLibrary>,
     pub bus: EventBus,
     pub semaphore: Arc<Semaphore>,
     pub running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -29,7 +32,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&settings.data_dir)?;
-        let registry = ProviderRegistry::load(settings.data_dir.join("providers.json"))?;
+        let registry = ProviderRegistry::load(settings.data_dir.join("providers.json"), settings.secret_store)?;
         let store = JobStore::open(&settings.data_dir.join("sessions.db"))?;
         let recovered = store.recover_orphaned_jobs()?;
         if recovered > 0 {
@@ -37,6 +40,7 @@ impl AppState {
                 "marked {recovered} orphaned running/queued job(s) as failed on startup"
             );
         }
+        let skills = SkillLibrary::open(settings.data_dir.join("skills"))?;
         let prefs = Prefs::load(settings.data_dir.join("settings.json"), &settings)?;
         let semaphore = Arc::new(Semaphore::new(prefs.get().max_parallel.max(1)));
         Ok(Self {
@@ -44,6 +48,7 @@ impl AppState {
             prefs: Arc::new(prefs),
             registry: Arc::new(registry),
             store: Arc::new(store),
+            skills: Arc::new(skills),
             bus: EventBus::new(),
             semaphore,
             running: Arc::new(Mutex::new(HashMap::new())),

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api } from "../api";
 import { joinCommand, PRESETS, PROTOCOLS, splitCommand } from "../providerKit";
 import type { Preset } from "../providerKit";
@@ -17,12 +17,17 @@ interface Props {
 }
 
 const NAME_RULE = /^[^\s/\\]+$/;
+/** What an environment variable name looks like; a pasted key never does. */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** A key the gateway already holds: in its key store, or (without one) in providers.json. */
+const SAVED_KEY_SOURCES = ["keyring", "memory", "file"];
 
 function initialKeyMode(existing?: Provider): KeyMode {
   const source = existing?.api_key_source ?? null;
-  if (!existing) return "env";
+  if (!existing) return "paste";
   if (source?.startsWith("env:")) return "env";
-  if (source === "file") return "paste";
+  if (source && SAVED_KEY_SOURCES.includes(source)) return "paste";
   return "none";
 }
 
@@ -38,6 +43,38 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
   const [keyEnv, setKeyEnv] = useState(existingEnv);
   const [keyValue, setKeyValue] = useState("");
   const [showKey, setShowKey] = useState(false);
+  const [movedKey, setMovedKey] = useState(false);
+  const hadSavedKey = SAVED_KEY_SOURCES.includes(existing?.api_key_source ?? "");
+  /** The gateway sends a saved key only to the URL it was saved for. */
+  const sameUrl = (a: string, b: string) => a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
+  const urlChanged = editing && !sameUrl(baseUrl, existing?.base_url ?? "");
+  const hasSavedKey = hadSavedKey && !urlChanged;
+  /** Where the gateway keeps a pasted key: undefined until known, null for plain text. */
+  const [keyStore, setKeyStore] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    api.settings().then(
+      (info) => live && setKeyStore(info.key_store ?? null),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  /** A key typed into the variable field goes where keys belong, never saved as a name. */
+  const onEnvInput = (value: string) => {
+    const trimmed = value.trim().replace(/^\$/, "");
+    if (trimmed.length >= 16 && !ENV_NAME.test(trimmed)) {
+      setKeyEnv(existingEnv);
+      setKeyValue(trimmed);
+      setKeyMode("paste");
+      setShowKey(false);
+      setMovedKey(true);
+      return;
+    }
+    setKeyEnv(value);
+  };
   const [timeout, setTimeoutValue] = useState(existing?.timeout_s ? String(existing.timeout_s) : "");
   const [maxTokens, setMaxTokens] = useState(existing?.max_tokens ? String(existing.max_tokens) : "");
   const [models, setModels] = useState<string[]>(existing?.models ?? []);
@@ -55,7 +92,8 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
     setBaseUrl(preset.base_url ?? "");
     setProtocol(preset.protocol);
     setCommand(joinCommand(preset.command));
-    setKeyMode(preset.api_key_env ? "env" : "none");
+    // Keyed presets start on Paste key; their usual variable is ready under Environment variable.
+    setKeyMode(preset.api_key_env ? "paste" : "none");
     setKeyEnv(preset.api_key_env ?? "");
     setKeyValue("");
     setMaxTokens(preset.max_tokens ? String(preset.max_tokens) : "");
@@ -71,7 +109,7 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
     if (isCli) return {};
     if (keyMode === "env") {
       const env = keyEnv.trim().replace(/^\$/, "");
-      return env && env !== existingEnv ? { api_key_env: env } : {};
+      return env && (env !== existingEnv || urlChanged) ? { api_key_env: env } : {};
     }
     if (keyMode === "paste") return keyValue ? { api_key: keyValue } : {};
     return existing?.api_key_source ? { api_key: "" } : {};
@@ -91,7 +129,9 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
     if (isCli && splitCommand(command).length === 0) return "Enter the command to run, e.g. claude -p";
     if (!isCli && !/^https?:\/\/\S+$/.test(baseUrl.trim())) return "Enter the base URL, starting with http:// or https://";
     if (!isCli && keyMode === "env" && !keyEnv.trim()) return "Enter the environment variable that holds the key.";
-    if (!isCli && keyMode === "paste" && !keyValue && existing?.api_key_source !== "file") return "Paste the API key, or choose another key option.";
+    if (!isCli && keyMode === "env" && !ENV_NAME.test(keyEnv.trim().replace(/^\$/, "")))
+      return "A variable name uses only letters, digits and underscores, e.g. OPENAI_API_KEY.";
+    if (!isCli && keyMode === "paste" && !keyValue && !hasSavedKey) return "Paste the API key, or choose another key option.";
     if (timeout && !(Number(timeout) >= 1)) return "Timeout must be at least 1 second.";
     if (maxTokens && !(Number.isInteger(Number(maxTokens)) && Number(maxTokens) > 0)) return "Max tokens must be a whole number.";
     return null;
@@ -267,21 +307,20 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
                   <div className="st-seg" role="radiogroup" aria-label="Where the key lives">
                     {(
                       [
-                        ["env", "Environment variable"],
                         ["paste", "Paste key"],
+                        ["env", "Environment variable"],
                         ["none", "No key"],
                       ] as Array<[KeyMode, string]>
                     ).map(([mode, label]) => (
                       <button key={mode} role="radio" aria-checked={keyMode === mode} className={keyMode === mode ? "on" : ""} onClick={() => setKeyMode(mode)}>
                         {label}
-                        {mode === "env" && <span className="st-seg-note">recommended</span>}
                       </button>
                     ))}
                   </div>
                   {keyMode === "env" && (
                     <>
-                      <input value={keyEnv} onChange={(e) => setKeyEnv(e.target.value)} placeholder="OPENAI_API_KEY" spellCheck={false} className="mono" />
-                      <span className="st-help">The gateway reads the key from this variable, so it never lands in a file. Set it in .env and restart.</span>
+                      <input value={keyEnv} onChange={(e) => onEnvInput(e.target.value)} placeholder="OPENAI_API_KEY" spellCheck={false} className="mono" />
+                      <span className="st-help">For servers and CI: the gateway reads the key from this variable when a job runs. Set it in .env and restart the gateway.</span>
                     </>
                   )}
                   {keyMode === "paste" && (
@@ -289,9 +328,10 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
                       <div className="st-input-btn">
                         <input
                           type={showKey ? "text" : "password"}
+                          autoFocus={movedKey || !editing}
                           value={keyValue}
                           onChange={(e) => setKeyValue(e.target.value)}
-                          placeholder={existing?.api_key_source === "file" ? "Saved: leave blank to keep it" : "sk-…"}
+                          placeholder={hasSavedKey ? "Saved: leave blank to keep it" : hadSavedKey ? "New URL: paste the key again" : "Paste your API key"}
                           autoComplete="off"
                           spellCheck={false}
                           className="mono"
@@ -300,7 +340,17 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
                           <EyeIcon />
                         </button>
                       </div>
-                      <span className="st-help st-help-warn">Stored in plain text in providers.json. Prefer an environment variable.</span>
+                      {movedKey && <span className="st-help st-help-good">That looked like the key itself, so it moved here.</span>}
+                      {keyStore === undefined ? null : keyStore === null ? (
+                        <span className="st-help st-help-warn">
+                          This system has no secure key store, so the key is saved in plain text in providers.json. Prefer an
+                          environment variable.
+                        </span>
+                      ) : (
+                        <span className="st-help">
+                          Kept in {keyStore}, never in a file, and never shown again.
+                        </span>
+                      )}
                     </>
                   )}
                   {keyMode === "none" && <span className="st-help">For local servers such as LM Studio or Ollama.</span>}

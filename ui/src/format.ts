@@ -53,6 +53,10 @@ export function eventSummary(event: JobEvent): string {
       return `→ ${String(payload.name ?? "?")}(${compactJson(payload.arguments)})`;
     case "tool_result":
       return `← ${String(payload.name ?? "")}: ${firstLine(String(payload.output ?? ""))}`;
+    case "skills": {
+      const names = Array.isArray(payload.names) ? payload.names.map(String).join(", ") : "";
+      return `${names} · ${payload.mode === "inline" ? "full text in the prompt" : "on demand with load_skill"}`;
+    }
     case "job": {
       const entries = Object.entries(payload)
         .map(([key, value]) => `${key}=${compactJson(value, 60)}`)

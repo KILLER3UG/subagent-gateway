@@ -25,6 +25,11 @@ export const GearIcon = () => (
     <path d="M8 1.8v1.6M8 12.6v1.6M14.2 8h-1.6M3.4 8H1.8M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1M12.4 12.4l-1.1-1.1M4.7 4.7 3.6 3.6" />
   </Icon>
 );
+export const BookIcon = () => (
+  <Icon>
+    <path d="M3 3.2c1.8-.6 3.5-.4 5 .8v9c-1.5-1.2-3.2-1.4-5-.8zM13 3.2c-1.8-.6-3.5-.4-5 .8v9c1.5-1.2 3.2-1.4 5-.8z" />
+  </Icon>
+);
 export const PlusIcon = () => (
   <Icon>
     <path d="M8 3v10M3 8h10" />

@@ -18,6 +18,19 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
 
+  app:
+    # The dashboard window (subagent-app) is Windows-only, so the Linux job never compiles it.
+    name: Windows app window test & clippy
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --bin subagent-app
+      - run: cargo clippy --locked --bin subagent-app -- -D warnings
+
   ui:
     name: Dashboard typecheck & build
     runs-on: ubuntu-latest

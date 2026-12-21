@@ -13,6 +13,8 @@ pub mod prefs;
 pub mod messages;
 pub mod providers;
 pub mod review;
+pub mod secrets;
 pub mod skill;
+pub mod skills;
 pub mod state;
 pub mod store;

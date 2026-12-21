@@ -28,11 +28,13 @@ Never get stuck because a provider or model isn't registered yet — you can con
 the fly:
 
 - **Register or update a provider** (auto-detects wire protocol + fetches `/models`):
-  - Prefer `api_key_env` over literal keys so secrets stay out of `providers.json`:
-    - MCP: `upsert_provider({ name: "openai", base_url: "https://api.openai.com/v1", api_key_env: "OPENAI_API_KEY" })`
-    - CLI: `subagent provider add openai --base-url https://api.openai.com/v1 --api-key-env OPENAI_API_KEY`
-  - If the user hands you a literal key directly, pass `--api-key-stdin` (CLI) or `api_key` (MCP),
-    and remind them they can migrate it to an env var later.
+  - If the user hands you a key, pass it as is: on Windows the gateway keeps it in Credential
+    Manager and `providers.json` holds only a reference. Never echo it back or write it to a file.
+    - MCP: `upsert_provider({ name: "openai", base_url: "https://api.openai.com/v1", api_key: "<the key>" })`
+    - CLI: `subagent provider add openai --base-url https://api.openai.com/v1 --api-key-stdin`
+      (pipe the key in on stdin; `--api-key` would leave it in shell history)
+  - If the key already lives in an environment variable where the gateway runs (servers, CI),
+    name it instead: `api_key_env: "OPENAI_API_KEY"` / `--api-key-env OPENAI_API_KEY`.
 - **Refresh models & pin defaults:**
   - MCP: `detect_provider({ name: "openai", replace: true })` → `set_provider_model({ name: "openai", default_model: "gpt-4o" })`
   - CLI: `subagent provider fetch-models openai --replace` → `subagent provider set-model openai gpt-4o`
@@ -131,3 +133,20 @@ opens a `pending` review built from gateway-observed workspace fingerprints and 
 | Cancel job | `cancel_job` | `subagent cancel <id>` |
 | Review queue / report | `list_reviews` / `get_review` | `subagent reviews` / `subagent review <id>` |
 | Accept / reject | `accept_review` / `reject_review` | `subagent accept` / `subagent reject` |
+
+## Passing skills to subagents
+
+Give a subagent the instructions it needs for a kind of work by passing skills with the job. It
+sees each skill's name and description and loads the full text with `load_skill` (cli providers
+and `tools: []` jobs get the full text in the prompt).
+
+| Action | MCP tool | CLI |
+|---|---|---|
+| Pass a skill file/folder | `run_subagent({ ..., skills: [{ path: "<dir or SKILL.md>" }] })` | `subagent run "<task>" --skill ./path/to/skill` |
+| Pass a saved skill | `run_subagent({ ..., skills: ["code-review"] })` | `subagent run "<task>" --skill code-review` |
+| Save / list / show / remove | `add_skill` / `list_skills` / `get_skill` / `delete_skill` | `subagent skill add <path>` / `list` / `show <name>` / `rm <name>` |
+
+- A bare `--skill` word is a saved name; a path needs a `/` or `.md` (e.g. `./my-skill`).
+- At most 16 skills per job, 64 KiB each, 256 KiB in all; a bad or unknown skill fails the job
+  with 400 before it runs. Continuations keep the job's skills.
+- Skills grant no tools or permissions. Never put this guide or a review key in a subagent's skills.

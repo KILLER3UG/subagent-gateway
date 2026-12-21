@@ -209,6 +209,18 @@ export default function JobChat({ detail, onBack, onCancel, onContinue }: Props)
             <span className="mono">{detail.workspace}</span>
             <span>·</span>
             <span>{formatTime(detail.created_at)}</span>
+            {detail.skills && detail.skills.length > 0 && (
+              <>
+                <span>·</span>
+                <span className="skill-chips" aria-label="Skills">
+                  {detail.skills.map((skill) => (
+                    <span key={skill.name} className="skill-chip" title={`${skill.description} (${skill.source ?? "saved"})`}>
+                      {skill.name}
+                    </span>
+                  ))}
+                </span>
+              </>
+            )}
           </div>
 
           {detail.error && <pre className="output error">{detail.error}</pre>}

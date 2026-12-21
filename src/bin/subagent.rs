@@ -39,13 +39,14 @@ enum ProviderCommand {
         /// Base API URL (e.g. https://api.openai.com/v1, http://localhost:1234/v1)
         #[arg(long)]
         base_url: Option<String>,
-        /// API key literal or $ENV_VAR reference (prefer --api-key-env)
+        /// API key, or a $ENV_VAR reference. On Windows the key goes to Credential
+        /// Manager, never providers.json. Prefer --api-key-stdin: this stays in shell history
         #[arg(long, conflicts_with_all = ["api_key_env", "api_key_stdin"])]
         api_key: Option<String>,
-        /// Read API key from stdin (avoids shell history)
+        /// Read the API key from stdin (keeps it out of shell history)
         #[arg(long, conflicts_with_all = ["api_key", "api_key_env"])]
         api_key_stdin: bool,
-        /// Environment variable name holding the API key
+        /// Name of an environment variable holding the API key (servers and CI)
         #[arg(long, conflicts_with_all = ["api_key", "api_key_stdin"])]
         api_key_env: Option<String>,
         /// Wire protocol: auto, openai_chat, openai_responses, anthropic, gemini, cli
@@ -90,6 +91,28 @@ enum ProviderCommand {
 }
 
 #[derive(Subcommand)]
+enum SkillCommand {
+    /// Save a skill from a SKILL.md file (or the folder holding one); replaces one with the same name
+    Add {
+        /// Path to a SKILL.md file, another .md file, or a skill folder
+        path: String,
+        /// Name to save it under (default: its frontmatter name, else the folder or file name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Description (default: its frontmatter description, else its first line)
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// List saved skills
+    List,
+    /// Print a saved skill's full text
+    Show { name: String },
+    /// Remove a saved skill
+    #[command(visible_alias = "remove")]
+    Rm { name: String },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Check gateway health
     Health,
@@ -120,6 +143,11 @@ enum Command {
         /// Comma-separated tool allowlist, or "*"
         #[arg(long)]
         tools: Option<String>,
+        /// A skill for the subagent (repeatable): a saved skill's name, or a
+        /// SKILL.md file or the folder holding one (a path needs a '/' or '.md',
+        /// e.g. ./my-skill), read here and sent inline
+        #[arg(long = "skill")]
+        skills: Vec<String>,
         #[arg(long)]
         label: Option<String>,
         /// Model turns before giving up (gateway default: 50)
@@ -218,19 +246,37 @@ enum Command {
         #[command(subcommand)]
         action: ProviderCommand,
     },
+    /// Manage the saved skills jobs can name with `run --skill` (add, list, show, rm)
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
+    },
     /// List providers (shortcut for `subagent provider list`)
     Providers,
     /// List models
     Models,
-    /// Open the dashboard in a browser
-    Dashboard,
+    /// Open the dashboard: in its own window when `subagent-app` is installed, else a browser
+    Dashboard {
+        /// Page to show: reviews, settings/providers, settings/gateway, settings/connect, settings/skills
+        page: Option<String>,
+        /// Use the default browser even when the app window is available
+        #[arg(long)]
+        browser: bool,
+    },
     /// Start a stdio MCP (Model Context Protocol) server exposing all gateway controls
     Mcp,
     /// Install the built-in operator skill globally for Claude Code, Codex, Gemini/Antigravity, OpenCode, and Cursor
     InstallSkill {
         /// Create all harness skill folders even if the harness is not yet installed
-        #[arg(long)]
+        #[arg(long, conflicts_with = "live")]
         all: bool,
+        /// Install the live skill from this gateway (GET /skill: its providers and models)
+        /// instead of the built-in guide; gateway restarts keep it
+        #[arg(long)]
+        live: bool,
+        /// With --live: only this harness (claude, codex, gemini, antigravity, opencode, cursor)
+        #[arg(long, requires = "live")]
+        harness: Option<String>,
     },
 }
 
@@ -267,6 +313,7 @@ fn print_provider_row(provider: &Value) {
         provider["base_url"].as_str().unwrap_or(""),
         match provider["api_key_source"].as_str() {
             Some("file") => "key: PLAIN TEXT".to_string(),
+            Some("keyring") => "key: credential manager".to_string(),
             Some(source) => format!("key: {source}"),
             None => "key: none".to_string(),
         },
@@ -316,6 +363,11 @@ fn print_event(event: &Value) {
             payload["error"].as_str().unwrap_or("")
         ),
         "warning" => eprintln!("  ! {}", payload["message"].as_str().unwrap_or("")),
+        "skills" => eprintln!(
+            "  · skills: {} (via {})",
+            list(&payload["names"]).join(", "),
+            payload["mode"].as_str().unwrap_or("?")
+        ),
         _ => {}
     }
 }
@@ -575,6 +627,36 @@ fn read_text(path: &str, what: &str) -> String {
     result.unwrap_or_else(|error| die(format!("could not read the {what} from {path}: {error}")))
 }
 
+/// Open the dashboard in its own window when `subagent-app` sits next to this
+/// CLI, as `cargo install --path .` puts it. False when there is no app here.
+fn open_app_window(url: &str, token: Option<&str>, page: &str) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let Some(app) = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(format!("subagent-app{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|path| path.is_file())
+    else {
+        return false;
+    };
+    let mut command = std::process::Command::new(app);
+    // The window outlives this command: don't hold its caller's pipes open.
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.arg("--url").arg(url);
+    if !page.is_empty() {
+        command.arg("--").arg(page);
+    }
+    // The token goes in the environment, not on a command line other processes can read.
+    if let Some(token) = token {
+        command.env("SUBAGENT_TOKEN", token);
+    }
+    command.spawn().is_ok()
+}
+
 fn open_browser(raw_url: &str) {
     let parsed = reqwest::Url::parse(raw_url)
         .unwrap_or_else(|error| die(format!("invalid dashboard URL '{raw_url}': {error}")));
@@ -606,6 +688,25 @@ fn parse_csv(raw: &str) -> Vec<String> {
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .collect()
+}
+
+/// The live skill (`SKILL.md` format) from the gateway's `GET /skill`.
+async fn fetch_live_skill(base: &str, token: Option<&str>) -> Result<String, String> {
+    let url = format!("{}/skill?format=skill", base.trim_end_matches('/'));
+    let mut request = reqwest::Client::new().get(&url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| format!("could not reach {base}: {error}"))?;
+    let status = response.status();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    if !status.is_success() {
+        return Err(format!("GET /skill: HTTP {}: {text}", status.as_u16()));
+    }
+    Ok(text)
 }
 
 #[tokio::main]
@@ -645,9 +746,23 @@ async fn main() {
                 die(error);
             }
         }
-        Command::InstallSkill { all } => {
-            let paths = subagent_gateway::skill::install_global(all)
-                .unwrap_or_else(|error| die(format!("could not install skill: {error}")));
+        Command::InstallSkill { all, live, harness } => {
+            let paths = if live {
+                let content = fetch_live_skill(&url, token.as_deref())
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                let home = subagent_gateway::skill::user_home()
+                    .unwrap_or_else(|| die("could not determine home directory"));
+                let paths = subagent_gateway::skill::install_live(&home, &content, harness.as_deref())
+                    .unwrap_or_else(|error| die(format!("could not install skill: {error}")));
+                if paths.is_empty() {
+                    die("no harness found on this computer: name one with --harness");
+                }
+                paths
+            } else {
+                subagent_gateway::skill::install_global(all)
+                    .unwrap_or_else(|error| die(format!("could not install skill: {error}")))
+            };
             if as_json {
                 let strings: Vec<String> = paths
                     .iter()
@@ -659,7 +774,8 @@ async fn main() {
                 }));
             } else {
                 println!(
-                    "installed global skill '{}' ({} locations):",
+                    "installed {} skill '{}' ({} locations):",
+                    if live { "live" } else { "global" },
                     subagent_gateway::skill::SKILL_NAME,
                     paths.len()
                 );
@@ -678,6 +794,7 @@ async fn main() {
             context,
             context_file,
             tools,
+            skills,
             label,
             max_turns,
             timeout,
@@ -704,6 +821,14 @@ async fn main() {
                     parse_csv(&tools)
                 }
             });
+            let skills: Vec<Value> = skills
+                .iter()
+                .map(|raw| {
+                    subagent_gateway::skills::skill_arg(raw)
+                        .and_then(|skill| serde_json::to_value(skill).map_err(|e| e.to_string()))
+                        .unwrap_or_else(|error| die(error))
+                })
+                .collect();
             let body = json!({
                 "task": task,
                 "workspace": workspace,
@@ -712,6 +837,7 @@ async fn main() {
                 "system": system,
                 "context": context,
                 "tools": tools,
+                "skills": skills,
                 "label": label,
                 "max_turns": max_turns,
                 "timeout_s": timeout,
@@ -821,6 +947,19 @@ async fn main() {
                 job["workspace"].as_str().unwrap_or("")
             );
             println!("task: {}", job["task"].as_str().unwrap_or(""));
+            if let Some(skills) = job["skills"].as_array().filter(|skills| !skills.is_empty()) {
+                let names: Vec<String> = skills
+                    .iter()
+                    .map(|skill| {
+                        format!(
+                            "{} ({})",
+                            skill["name"].as_str().unwrap_or("?"),
+                            skill["source"].as_str().unwrap_or("?")
+                        )
+                    })
+                    .collect();
+                println!("skills: {}", names.join(", "));
+            }
             if !follow {
                 if let Some(events) = job.get("events").and_then(Value::as_array) {
                     for event in events {
@@ -1114,6 +1253,88 @@ async fn main() {
                 }
             }
         },
+        Command::Skill { action } => match action {
+            SkillCommand::Add {
+                path,
+                name,
+                description,
+            } => {
+                let mut skill = subagent_gateway::skills::read_skill_file(std::path::Path::new(&path))
+                    .unwrap_or_else(|error| die(error));
+                if name.is_some() {
+                    skill.name = name;
+                }
+                if description.is_some() {
+                    skill.description = description;
+                }
+                let body = serde_json::to_value(&skill).unwrap_or_else(|error| die(error));
+                let saved = client
+                    .call(reqwest::Method::POST, "/skills", Some(body))
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&saved);
+                } else {
+                    println!(
+                        "saved skill {} ({} bytes): {}",
+                        saved["name"].as_str().unwrap_or("?"),
+                        saved["bytes"],
+                        saved["description"].as_str().unwrap_or("")
+                    );
+                }
+            }
+            SkillCommand::List => {
+                let skills = client
+                    .call(reqwest::Method::GET, "/skills", None)
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&skills);
+                    return;
+                }
+                let skills = skills.as_array().cloned().unwrap_or_default();
+                if skills.is_empty() {
+                    eprintln!("no saved skills: add one with `subagent skill add <path>`");
+                }
+                for skill in skills {
+                    println!(
+                        "{:<24} {:>7}  {}",
+                        skill["name"].as_str().unwrap_or(""),
+                        skill["bytes"],
+                        truncate(skill["description"].as_str().unwrap_or(""), 90)
+                    );
+                }
+            }
+            SkillCommand::Show { name } => {
+                let encoded = encode_component(&name);
+                let skill = client
+                    .call(reqwest::Method::GET, &format!("/skills/{encoded}"), None)
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&skill);
+                } else {
+                    eprintln!(
+                        "{}: {}",
+                        skill["name"].as_str().unwrap_or("?"),
+                        skill["description"].as_str().unwrap_or("")
+                    );
+                    println!("{}", skill["content"].as_str().unwrap_or(""));
+                }
+            }
+            SkillCommand::Rm { name } => {
+                let encoded = encode_component(&name);
+                let deleted = client
+                    .call(reqwest::Method::DELETE, &format!("/skills/{encoded}"), None)
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&deleted);
+                } else {
+                    println!("removed skill {name}");
+                }
+            }
+        },
         Command::Providers => {
             let providers = client
                 .call(reqwest::Method::GET, "/providers", None)
@@ -1149,6 +1370,22 @@ async fn main() {
                 );
             }
         }
-        Command::Dashboard => open_browser(&url),
+        Command::Dashboard { page, browser } => {
+            let page = page.unwrap_or_default();
+            let page = page.trim().trim_start_matches('#').trim_matches('/');
+            if !page
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'))
+            {
+                die(format!("'{page}' is not a dashboard page (try reviews or settings/providers)"));
+            }
+            if browser || !open_app_window(&url, token.as_deref(), page) {
+                if page.is_empty() {
+                    open_browser(&url);
+                } else {
+                    open_browser(&format!("{}/#{page}", url.trim_end_matches('/')));
+                }
+            }
+        }
     }
 }

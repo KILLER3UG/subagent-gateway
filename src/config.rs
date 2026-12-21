@@ -3,6 +3,8 @@ use std::env;
 use std::path::PathBuf;
 use std::str::FromStr;
 
+use crate::secrets::SecretBackend;
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub data_dir: PathBuf,
@@ -21,6 +23,8 @@ pub struct Settings {
     pub retry_backoff_ms: u64,
     pub bind: String,
     pub static_dir: PathBuf,
+    /// Where pasted provider API keys are kept (Windows Credential Manager on Windows).
+    pub secret_store: SecretBackend,
     /// Environment variables that were set at startup. A setting fixed by the
     /// environment cannot be changed from the dashboard.
     pub env_set: Vec<String>,
@@ -59,6 +63,7 @@ impl Settings {
             static_dir: env::var("SUBAGENT_UI_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("ui/dist")),
+            secret_store: SecretBackend::platform_default(),
             env_set: crate::prefs::FIELDS
                 .iter()
                 .map(|field| field.env)

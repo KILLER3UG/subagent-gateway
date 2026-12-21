@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::error::AppResult;
 use crate::messages::Message;
 use crate::review::Report;
+use crate::skills::{JobSkill, SkillInfo};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS jobs (
@@ -80,6 +81,11 @@ fn normalize_cmp(path: &str) -> std::path::PathBuf {
     }
 }
 
+fn parse_skills(text: Option<String>) -> Vec<JobSkill> {
+    text.and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct JobRow {
     pub id: String,
@@ -104,6 +110,8 @@ pub struct JobRow {
     /// Latest review state: pending, accepted or rejected. `None` before the
     /// first run ends.
     pub review: Option<String>,
+    /// The skills the job was given: names and descriptions, not their text.
+    pub skills: Vec<SkillInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +153,14 @@ impl JobStore {
         )?;
         if !has_timeout {
             conn.execute_batch("ALTER TABLE jobs ADD COLUMN timeout_s REAL")?;
+        }
+        let has_skills: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'skills')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_skills {
+            conn.execute_batch("ALTER TABLE jobs ADD COLUMN skills TEXT")?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -217,6 +233,24 @@ impl JobStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// Record the skills a job runs with, text included, for every later run.
+    pub fn set_job_skills(&self, id: &str, skills: &[JobSkill]) -> AppResult<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let text = (!skills.is_empty()).then(|| serde_json::to_string(skills)).transpose()?;
+        conn.execute("UPDATE jobs SET skills = ?2 WHERE id = ?1", params![id, text])?;
+        Ok(())
+    }
+
+    /// The skills a job runs with, text included.
+    pub fn job_skills(&self, id: &str) -> AppResult<Vec<JobSkill>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let text: Option<String> = conn
+            .query_row("SELECT skills FROM jobs WHERE id = ?1", params![id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        Ok(parse_skills(text))
     }
 
     pub fn mark_running(&self, id: &str) -> AppResult<()> {
@@ -402,7 +436,8 @@ impl JobStore {
 
     const JOB_COLUMNS: &'static str = "id, label, source, provider, model, workspace, system, task, \
         tools, max_turns, status, output, error, usage, created_at, started_at, finished_at, \
-        (SELECT state FROM reviews WHERE job_id = jobs.id ORDER BY round DESC LIMIT 1), timeout_s";
+        (SELECT state FROM reviews WHERE job_id = jobs.id ORDER BY round DESC LIMIT 1), timeout_s, \
+        skills";
 
     fn row_to_job(row: &Row<'_>) -> rusqlite::Result<JobRow> {
         Ok(JobRow {
@@ -429,6 +464,10 @@ impl JobStore {
             finished_at: row.get(16)?,
             review: row.get(17)?,
             timeout_s: row.get(18)?,
+            skills: parse_skills(row.get::<_, Option<String>>(19)?)
+                .iter()
+                .map(JobSkill::info)
+                .collect(),
         })
     }
 

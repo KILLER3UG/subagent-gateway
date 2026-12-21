@@ -32,6 +32,10 @@ pub struct JobRequest {
     /// Seconds to wait for each model reply, overriding the provider's.
     #[serde(default)]
     pub timeout_s: Option<f64>,
+    /// Skills for the subagent: saved skills' names, or inline
+    /// `{name, description, content}` objects.
+    #[serde(default)]
+    pub skills: Vec<crate::skills::SkillRef>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

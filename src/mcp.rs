@@ -110,7 +110,7 @@ impl GatewayClient {
 
 /// Complete MCP tool catalog covering every gateway feature.
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "gateway_health",
             "description": "Check whether the subagent-gateway server is reachable and healthy.",
@@ -134,14 +134,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "upsert_provider",
-            "description": "Create or update a provider with base_url, API key (prefer api_key_env, or pass api_key directly), optional protocol, models, default_model, timeout_s, max_tokens, or CLI command. Automatically detects the wire protocol and fetches available models when base_url is provided.",
+            "description": "Create or update a provider with base_url, API key (pass the key the user gives you as api_key: on Windows the gateway keeps it in Credential Manager, never in providers.json; or name an environment variable with api_key_env), optional protocol, models, default_model, timeout_s, max_tokens, or CLI command. Automatically detects the wire protocol and fetches available models when base_url is provided.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Unique provider name (no slashes or spaces)." },
                     "base_url": { "type": "string", "description": "Base API URL (e.g. https://api.openai.com/v1, http://localhost:1234/v1)." },
-                    "api_key": { "type": "string", "description": "API key literal or $ENV_VAR reference. Pass empty string to clear a stored key." },
-                    "api_key_env": { "type": "string", "description": "Environment variable name holding the API key (preferred over api_key)." },
+                    "api_key": { "type": "string", "description": "The API key itself (stored in Windows Credential Manager, never echoed back) or a $ENV_VAR reference. Pass empty string to clear a stored key." },
+                    "api_key_env": { "type": "string", "description": "Name of an environment variable holding the API key, for servers and CI (e.g. OPENAI_API_KEY). Never the key itself." },
                     "protocol": { "type": "string", "enum": ["auto", "openai_chat", "openai_responses", "anthropic", "gemini", "cli"], "description": "Wire protocol (default: auto)." },
                     "models": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit model list; leave omitted to auto-discover from GET /models." },
                     "default_model": { "type": "string", "description": "Default model id to use for this provider." },
@@ -206,6 +206,24 @@ pub fn tool_definitions() -> Value {
                     "system": { "type": "string", "description": "Optional system prompt." },
                     "context": { "type": "string", "description": "Optional extra context appended to the task." },
                     "tools": { "type": "array", "items": { "type": "string" }, "description": "Optional tool allowlist (e.g. ['read_file', 'edit_file']) or ['*']." },
+                    "skills": {
+                        "type": "array",
+                        "description": "Skills (SKILL.md instructions) for the subagent, at most 16. Each item is a saved skill's name (see list_skills), {\"path\": \"<SKILL.md file or skill folder>\"} read from this computer, or {\"name\", \"description\", \"content\"} inline. With tools the subagent loads them on demand with load_skill; with tools: [] or a cli provider their full text goes into its prompt. Skills grant no extra permissions.",
+                        "items": {
+                            "anyOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": { "type": "string" },
+                                        "name": { "type": "string" },
+                                        "description": { "type": "string" },
+                                        "content": { "type": "string" }
+                                    }
+                                }
+                            ]
+                        }
+                    },
                     "label": { "type": "string", "description": "Caller label shown on the dashboard." },
                     "max_turns": { "type": "integer", "description": "Max model turns before stopping (default 50)." },
                     "timeout_s": { "type": "number", "description": "Seconds to wait per model reply (default 300)." },
@@ -325,7 +343,82 @@ pub fn tool_definitions() -> Value {
                 "required": ["id", "key", "note"]
             }
         }
+    ]);
+    if let (Some(all), Value::Array(more)) = (tools.as_array_mut(), skill_tool_definitions()) {
+        all.extend(more);
+    }
+    tools
+}
+
+/// The saved skill library's tools (kept apart: one `json!` this long
+/// passes the macro recursion limit).
+fn skill_tool_definitions() -> Value {
+    json!([
+        {
+            "name": "list_skills",
+            "description": "List the saved skills (name, description, size) that run_subagent can pass by name.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "add_skill",
+            "description": "Save a skill (SKILL.md text) in the gateway's library so jobs can name it in run_subagent's skills. Give content, or path to a SKILL.md file or skill folder on this computer. Name and description default to the frontmatter. Replaces a saved skill with the same name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "A SKILL.md file, another .md file, or a folder holding SKILL.md." },
+                    "content": { "type": "string", "description": "The skill's full text (instead of path)." },
+                    "name": { "type": "string", "description": "Name: 1-64 lowercase letters, digits, '-', '_' or '.'." },
+                    "description": { "type": "string", "description": "When the subagent should use it (at most 1024 characters)." }
+                }
+            }
+        },
+        {
+            "name": "get_skill",
+            "description": "Get a saved skill, its full text included.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "Skill name." } },
+                "required": ["name"]
+            }
+        },
+        {
+            "name": "delete_skill",
+            "description": "Remove a saved skill from the library. Jobs that already ran with it keep their copy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "Skill name." } },
+                "required": ["name"]
+            }
+        }
     ])
+}
+
+/// A skill given to the MCP server as `{path}` (read here, on the caller's
+/// computer), `{content}` or a plain name, made ready for the gateway: it
+/// never reads a path itself.
+fn skill_from_arg(item: &Value) -> Result<Value, String> {
+    let Some(object) = item.as_object() else {
+        return match item {
+            Value::String(_) => Ok(item.clone()),
+            _ => Err("each skill is a saved skill's name, {\"path\"} or {\"content\"}".into()),
+        };
+    };
+    let mut skill = match object.get("path").and_then(Value::as_str) {
+        Some(path) => {
+            if object.contains_key("content") {
+                return Err("give a skill's path or its content, not both".into());
+            }
+            serde_json::to_value(crate::skills::read_skill_file(std::path::Path::new(path))?)
+                .map_err(|error| error.to_string())?
+        }
+        None => json!({ "content": object.get("content").cloned().unwrap_or(Value::Null) }),
+    };
+    for field in ["name", "description"] {
+        if let Some(value) = object.get(field).filter(|value| !value.is_null()) {
+            skill[field] = value.clone();
+        }
+    }
+    Ok(skill)
 }
 
 fn require_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, String> {
@@ -394,6 +487,13 @@ async fn execute_tool(client: &GatewayClient, name: &str, args: &Value) -> Resul
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("wait");
                 obj.remove("wait_timeout_s");
+                if let Some(skills) = obj.get("skills").and_then(Value::as_array) {
+                    let skills = skills
+                        .iter()
+                        .map(skill_from_arg)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    obj.insert("skills".into(), Value::Array(skills));
+                }
             }
             let created = client
                 .call(reqwest::Method::POST, "/jobs", Some(body))
@@ -519,6 +619,28 @@ async fn execute_tool(client: &GatewayClient, name: &str, args: &Value) -> Resul
             } else {
                 Ok(job)
             }
+        }
+        "list_skills" => client.call(reqwest::Method::GET, "/skills", None).await,
+        "add_skill" => {
+            if args.get("path").is_none() && args.get("content").is_none() {
+                return Err("give the skill's content, or the path of its SKILL.md".into());
+            }
+            let skill = skill_from_arg(args)?;
+            client
+                .call(reqwest::Method::POST, "/skills", Some(skill))
+                .await
+        }
+        "get_skill" => {
+            let name = encode_component(require_str(args, "name")?);
+            client
+                .call(reqwest::Method::GET, &format!("/skills/{name}"), None)
+                .await
+        }
+        "delete_skill" => {
+            let name = encode_component(require_str(args, "name")?);
+            client
+                .call(reqwest::Method::DELETE, &format!("/skills/{name}"), None)
+                .await
         }
         other => Err(format!("unknown MCP tool: {other}")),
     }

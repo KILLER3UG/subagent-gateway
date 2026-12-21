@@ -15,6 +15,9 @@ use crate::messages::Message;
 use crate::providers::detect::{detect_protocol, discover_models};
 use crate::providers::Provider;
 use crate::review::{build_report, snapshot_async, RunEvidence, Snapshot};
+use crate::skills::{
+    check_cli_skills, prompt_section, resolve, JobSkill, LoadSkill, LOAD_SKILL_TOOL,
+};
 use crate::state::AppState;
 
 struct JobParams {
@@ -27,6 +30,7 @@ struct JobParams {
     max_turns: u32,
     timeout_s: Option<f64>,
     first_user_message: Option<String>,
+    skills: Vec<JobSkill>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -44,9 +48,13 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
             ));
         }
     }
+    let skills = resolve(&request.skills, &state.skills)?;
     let (provider, model) = state
         .registry
         .resolve(request.provider.as_deref(), request.model.as_deref())?;
+    if provider.effective_protocol() == "cli" {
+        check_cli_skills(&skills)?;
+    }
     let job_id = Uuid::new_v4().simple().to_string();
     let workspace = prepare_workspace(state, request.workspace.as_deref(), &job_id)?;
     let max_turns = request.max_turns.unwrap_or(state.tunables().default_max_turns);
@@ -68,6 +76,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
     state
         .store
         .set_review_key(&job_id, &Uuid::new_v4().simple().to_string())?;
+    state.store.set_job_skills(&job_id, &skills)?;
 
     let first_user_message = match request.context {
         Some(context) if !context.is_empty() => {
@@ -94,6 +103,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         max_turns,
         timeout_s,
         first_user_message,
+        skills,
         cancel,
     };
     let state = state.clone();
@@ -114,6 +124,8 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
     let (provider, model) = state
         .registry
         .resolve(Some(&job.provider), Some(&job.model))?;
+    // Before the job is marked running, so a failure here cannot strand it.
+    let skills = state.store.job_skills(job_id)?;
     // Atomically transition from terminal -> running so two concurrent
     // continue calls can never spawn duplicate runs for the same job.
     if !state.store.try_mark_running(job_id)? {
@@ -165,6 +177,7 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
         max_turns,
         timeout_s: job.timeout_s,
         first_user_message: None,
+        skills,
         cancel,
     };
     let state = state.clone();
@@ -286,6 +299,7 @@ async fn run_job(state: AppState, params: JobParams) {
         max_turns,
         timeout_s,
         first_user_message,
+        skills,
         cancel,
     } = params;
 
@@ -350,6 +364,7 @@ async fn run_job(state: AppState, params: JobParams) {
         tools.as_deref(),
         max_turns,
         timeout_s,
+        &skills,
         &writes,
         cancel.clone(),
     )
@@ -508,6 +523,7 @@ async fn execute_job(
     requested_tools: Option<&[String]>,
     max_turns: u32,
     timeout_s: Option<f64>,
+    skills: &[JobSkill],
     writes: &WriteLog,
     cancel: Arc<AtomicBool>,
 ) -> AppResult<RunResult> {
@@ -546,15 +562,45 @@ async fn execute_job(
         cancel: Some(cancel.clone()),
         writes: writes.clone(),
     });
-    let tools = select_tools(requested_tools, available).map_err(AppError::BadRequest)?;
+    // `load_skill` is not a workspace tool: drop it from the allowlist.
+    let requested: Option<Vec<String>> = requested_tools.map(|names| {
+        names.iter().filter(|name| *name != LOAD_SKILL_TOOL).cloned().collect()
+    });
+    let mut tools = select_tools(requested.as_deref(), available).map_err(AppError::BadRequest)?;
+
+    // Skills reach the model through `load_skill` when it can call tools;
+    // a CLI agent, or a job that asked for no tools, gets their full text.
+    let mut system_text = system.clone().unwrap_or_default();
+    if !skills.is_empty() {
+        let tool_mode = provider.effective_protocol() != "cli" && !tools.is_empty();
+        if tool_mode {
+            tools.insert(
+                LOAD_SKILL_TOOL.into(),
+                Arc::new(LoadSkill {
+                    skills: skills.iter().map(|skill| skill.skill.clone()).collect(),
+                }),
+            );
+        }
+        if !system_text.is_empty() {
+            system_text.push_str("\n\n");
+        }
+        system_text.push_str(&prompt_section(skills, tool_mode));
+        emit(
+            state,
+            job_id,
+            "skills",
+            json!({
+                "names": skills.iter().map(|skill| &skill.skill.name).collect::<Vec<_>>(),
+                "mode": if tool_mode { "load_skill" } else { "inline" },
+            }),
+        );
+    }
 
     let mut messages = Vec::new();
-    if let Some(system) = system {
-        if !system.is_empty() {
-            messages.push(Message::System {
-                content: system.clone(),
-            });
-        }
+    if !system_text.is_empty() {
+        messages.push(Message::System {
+            content: system_text,
+        });
     }
     messages.extend(state.store.messages(job_id)?);
 

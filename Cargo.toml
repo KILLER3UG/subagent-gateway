@@ -30,3 +30,19 @@ similar = "2"
 
 [dev-dependencies]
 tempfile = "3"
+
+# `subagent-app`, the dashboard's desktop window: Windows only, so the gateway and
+# CLI build anywhere without webview system libraries.
+[target."cfg(windows)".dependencies]
+# Pasted provider API keys live in Windows Credential Manager, not providers.json.
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+tao = "0.38"
+wry = "0.58"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

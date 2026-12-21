@@ -1,17 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { api } from "../api";
 import { PRESETS, protocolLabel, providerHealth } from "../providerKit";
 import type { GatewaySettings, ProbeResult, Provider, SettingField } from "../types";
 import ProviderEditor from "./ProviderEditor";
-import { CheckIcon, ChevronLeftIcon, CopyIcon, PlugIcon, PlusIcon, ServerIcon, SlidersIcon, TrashIcon } from "./icons";
+import SkillsPanel from "./SkillsPanel";
+import { BookIcon, CheckIcon, ChevronLeftIcon, CopyIcon, PlugIcon, PlusIcon, ServerIcon, SlidersIcon, TrashIcon } from "./icons";
 
-export type SettingsSection = "providers" | "gateway" | "connect";
+export type SettingsSection = "providers" | "gateway" | "connect" | "skills";
 
 export const SECTIONS: Array<{ id: SettingsSection; label: string; icon: () => ReactElement }> = [
   { id: "providers", label: "Providers", icon: ServerIcon },
   { id: "gateway", label: "Gateway", icon: SlidersIcon },
   { id: "connect", label: "Connect agents", icon: PlugIcon },
+  { id: "skills", label: "Skills", icon: BookIcon },
 ];
 
 export function SettingsNav({
@@ -61,7 +63,8 @@ export default function Settings({ section, providers, onProvidersChanged, onToa
       <div className="st-track">
         {section === "providers" && <ProvidersSection providers={providers} onChanged={onProvidersChanged} onToast={onToast} />}
         {section === "gateway" && <GatewaySection onToast={onToast} />}
-        {section === "connect" && <ConnectSection onToast={onToast} />}
+        {section === "connect" && <ConnectSection providers={providers} onToast={onToast} />}
+        {section === "skills" && <SkillsPanel onToast={onToast} />}
       </div>
     </main>
   );
@@ -166,7 +169,7 @@ function ProvidersSection({
                     {provider.protocol === "cli"
                       ? (provider.command ?? []).join(" ")
                       : `${provider.models.length} models · ${provider.default_model ?? "no default"}`}
-                    {provider.api_key_source && <> · key from {provider.api_key_source.replace("env:", "$")}</>}
+                    {provider.api_key_source && <> · {keySourceLabel(provider.api_key_source)}</>}
                   </div>
                   {provider.api_key_warning && <div className="st-prov-warn">{provider.api_key_warning}</div>}
                 </div>
@@ -425,6 +428,25 @@ function SettingRow({
 
 /* -------------------------------------------------------------------- connect */
 
+/** Clipboard API first; a hidden textarea where a webview refuses it. */
+async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    if (!ok) throw new Error("copy refused");
+  }
+}
+
 function Snippet({ title, text, onToast }: { title: string; text: string; onToast: (m: string) => void }) {
   const [copied, setCopied] = useState(false);
   return (
@@ -435,7 +457,7 @@ function Snippet({ title, text, onToast }: { title: string; text: string; onToas
           className="st-btn st-btn-ghost"
           onClick={async () => {
             try {
-              await navigator.clipboard.writeText(text);
+              await copyText(text);
               setCopied(true);
               window.setTimeout(() => setCopied(false), 1500);
             } catch {
@@ -451,7 +473,147 @@ function Snippet({ title, text, onToast }: { title: string; text: string; onToas
   );
 }
 
-function ConnectSection({ onToast }: { onToast: (message: string) => void }) {
+type SkillFormat = "skill" | "agents" | "prompt";
+
+const SKILL_FILES: Record<SkillFormat, string> = {
+  skill: "SKILL.md",
+  agents: "AGENTS.md",
+  prompt: "subagent-gateway-prompt.md",
+};
+
+/** Where the skill goes in each harness; `install` is its `subagent install-skill --harness` id. */
+const HARNESSES: Array<{ id: string; label: string; format: SkillFormat; where: string; install?: string }> = [
+  { id: "claude", label: "Claude Code", format: "skill", install: "claude", where: "A skill: ~/.claude/skills/subagent-gateway/SKILL.md, or paste it into the chat." },
+  { id: "codex", label: "Codex", format: "agents", install: "codex", where: "Append to AGENTS.md in the repo (or ~/.codex/AGENTS.md), or install it as a skill." },
+  { id: "gemini", label: "Gemini CLI", format: "agents", install: "gemini", where: "Append to GEMINI.md in the repo (or ~/.gemini/GEMINI.md), or install it as a skill." },
+  { id: "cursor", label: "Cursor", format: "agents", install: "cursor", where: "Append to AGENTS.md in the project root, or install it as a skill." },
+  { id: "antigravity", label: "Antigravity", format: "skill", install: "antigravity", where: "A skill folder named subagent-gateway holding this SKILL.md." },
+  { id: "opencode", label: "OpenCode", format: "agents", install: "opencode", where: "Append to AGENTS.md in the repo (or ~/.config/opencode/AGENTS.md), or install it as a skill." },
+  { id: "any", label: "Any agent", format: "prompt", where: "Paste it into the agent's system prompt or first message." },
+];
+
+function useFlash(): [boolean, () => void] {
+  const [on, setOn] = useState(false);
+  return [on, () => {
+    setOn(true);
+    window.setTimeout(() => setOn(false), 1500);
+  }];
+}
+
+function SkillCard({ providers, onToast }: { providers: Provider[]; onToast: (message: string) => void }) {
+  const [copied, flashCopied] = useFlash();
+  const [copiedVariant, flashVariant] = useFlash();
+  const [harness, setHarness] = useState(HARNESSES[0]);
+  const [preview, setPreview] = useState<{ format: SkillFormat; text: string } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const latest = useRef(0);
+
+  // The skill carries the live catalog: fetch it again whenever the harness
+  // (its format) or the provider list changes, and drop answers that arrive
+  // after a newer request, so the preview never shows one format under another's name.
+  const load = useCallback(async () => {
+    const request = ++latest.current;
+    setPreview(null);
+    setError(null);
+    try {
+      const text = await api.skill(harness.format);
+      if (request === latest.current) setPreview({ format: harness.format, text });
+    } catch (err) {
+      if (request === latest.current) setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [harness.format]);
+  // Keyed on what the skill shows, not the array's identity, which changes on every refresh.
+  const catalogKey = providers.map((p) => `${p.name}:${p.default_model ?? ""}:${p.models.length}:${p.api_key_warning ?? ""}`).join("|");
+  useEffect(() => {
+    void load();
+  }, [load, catalogKey]);
+
+  // Copy always asks the gateway again: a copy made now must list today's models.
+  const copy = async (format: SkillFormat, done: () => void, where: string) => {
+    try {
+      await copyText(await api.skill(format));
+      done();
+      onToast(`Skill copied · paste it into ${where}`);
+    } catch (err) {
+      onToast(`Copy failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const download = () => {
+    if (!preview) return;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([preview.text], { type: "text/markdown;charset=utf-8" }));
+    link.download = SKILL_FILES[preview.format];
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    onToast(`${SKILL_FILES[preview.format]} downloaded`);
+  };
+
+  const file = SKILL_FILES[harness.format];
+  const count = `${providers.length} provider${providers.length === 1 ? "" : "s"}`;
+
+  return (
+    <section className="st-card st-skill">
+      <div className="st-skill-hero">
+        <div>
+          <h3>Copy the skill</h3>
+          <p className="st-sub">
+            Paste it into any other agent (Claude Code, Codex, Gemini CLI, Cursor, Antigravity, OpenCode) as a skill, in AGENTS.md, or straight into the chat. It teaches the agent this gateway, its {count} and their models, and how to run, wait for and review jobs. Your token and API keys are never in it.
+          </p>
+        </div>
+        <button className="st-btn st-btn-primary st-skill-copy" onClick={() => void copy("skill", flashCopied, "any harness")} aria-label="Copy skill">
+          {copied ? <CheckIcon /> : <CopyIcon />} {copied ? "Copied" : "Copy skill"}
+        </button>
+      </div>
+
+      <details className="st-skill-more">
+        <summary>More ways to add it: per harness, download, install, preview</summary>
+        <div className="st-skill-body">
+          <div className="st-seg" role="group" aria-label="Harness">
+            {HARNESSES.map((h) => (
+              <button key={h.id} className={harness.id === h.id ? "on" : ""} aria-pressed={harness.id === h.id} onClick={() => setHarness(h)}>
+                {h.label}
+              </button>
+            ))}
+          </div>
+          <span className="st-help">{harness.where}</span>
+
+          <div className="st-row-gap">
+            <button className="st-btn" onClick={() => void copy(harness.format, flashVariant, harness.label)} aria-label={`Copy ${file}`}>
+              {copiedVariant ? <CheckIcon /> : <CopyIcon />} {copiedVariant ? "Copied" : `Copy ${file}`}
+            </button>
+            <button className="st-btn" onClick={download} disabled={!preview}>
+              Download {file}
+            </button>
+          </div>
+
+          {harness.install && (
+            <Snippet
+              title={`install for ${harness.label} (writes its skills folder; gateway restarts keep it)`}
+              text={`subagent install-skill --live --harness ${harness.install} --url ${window.location.origin}`}
+              onToast={onToast}
+            />
+          )}
+
+          {error && <div className="st-banner bad">{error}</div>}
+          <div className="st-snippet">
+            <div className="st-snippet-head">
+              <span>{preview ? `${SKILL_FILES[preview.format]} · ${preview.text.split("\n").length} lines · ${count}` : "loading…"}</span>
+              <button className="st-btn st-btn-ghost" onClick={() => void load()} title="Fetch again from the gateway">
+                Refresh
+              </button>
+            </div>
+            <pre className="st-skill-preview" aria-label="Skill preview">{preview?.text ?? ""}</pre>
+          </div>
+        </div>
+      </details>
+    </section>
+  );
+}
+
+function ConnectSection({ providers, onToast }: { providers: Provider[]; onToast: (message: string) => void }) {
   const url = window.location.origin;
   const mcp = JSON.stringify(
     { mcpServers: { "subagent-gateway": { command: "subagent", args: ["mcp"], env: { SUBAGENT_URL: url } } } },
@@ -462,8 +624,9 @@ function ConnectSection({ onToast }: { onToast: (message: string) => void }) {
     <>
       <header className="st-head">
         <h1>Connect agents</h1>
-        <p>Any harness can hand work to the gateway: Claude Code, Codex, Gemini CLI, Cursor. Use MCP where the harness supports it, or the CLI anywhere.</p>
+        <p>Any harness can hand work to the gateway: Claude Code, Codex, Gemini CLI, Cursor, Antigravity, OpenCode. Copy the skill below, or wire up MCP, the CLI or HTTP by hand.</p>
       </header>
+      <SkillCard providers={providers} onToast={onToast} />
       <section className="st-group">
         <h2>MCP server</h2>
         <p className="st-sub">Add this to the harness's MCP config (for Claude Code: <code>claude mcp add</code> or <code>.mcp.json</code>).</p>
@@ -487,4 +650,12 @@ function ConnectSection({ onToast }: { onToast: (message: string) => void }) {
       </section>
     </>
   );
+}
+
+/** Where a provider's key lives, in a few words. Never the key itself. */
+function keySourceLabel(source: string): string {
+  if (source.startsWith("env:")) return `key from $${source.slice(4)}`;
+  if (source === "keyring") return "key in Credential Manager";
+  if (source === "file") return "key in plain text";
+  return `key from ${source}`;
 }

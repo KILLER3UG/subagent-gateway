@@ -15,6 +15,8 @@ fn snapshot(state: &AppState) -> Value {
         "providers_file": settings.data_dir.join("providers.json").display().to_string(),
         "settings_file": state.prefs.path().display().to_string(),
         "token_required": settings.gateway_token.is_some(),
+        // Where a pasted provider key is kept; null: in providers.json, in plain text.
+        "key_store": state.registry.key_store(),
         "fields": state.prefs.describe(),
     })
 }

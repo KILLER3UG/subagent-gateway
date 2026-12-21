@@ -2,6 +2,8 @@
 pub mod jobs;
 pub mod providers;
 pub mod settings;
+pub mod skill;
+pub mod skills;
 pub mod sse;
 
 use axum::extract::{Request, State};
@@ -31,6 +33,12 @@ pub fn router(state: AppState) -> Router {
             get(settings::get_settings).patch(settings::patch_settings),
         )
         .route("/models", get(providers::models))
+        .route("/skill", get(skill::get_skill))
+        .route("/skills", get(skills::list).post(skills::save))
+        .route(
+            "/skills/{name}",
+            get(skills::get_one).delete(skills::delete_one),
+        )
         .route("/jobs", get(jobs::list).post(jobs::create))
         .route("/jobs/{id}", get(jobs::get_one))
         .route("/jobs/{id}/cancel", post(jobs::cancel))
@@ -86,7 +94,7 @@ fn is_loopback_host(host: &str) -> bool {
     port_ok && matches!(name, "127.0.0.1" | "localhost")
 }
 
-fn is_loopback_bind(bind: &str) -> bool {
+pub(crate) fn is_loopback_bind(bind: &str) -> bool {
     is_loopback_host(bind)
 }
 

@@ -8,15 +8,19 @@
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File scripts\subagent_gateway_tray.ps1
 # Render the menu and icons to a PNG without touching the gateway (for checks):
 #   powershell.exe -NoProfile -File scripts\subagent_gateway_tray.ps1 -PreviewPath out.png [-PreviewTheme dark|light]
+# Open the dashboard window on a page the way the menu does, then exit (for checks):
+#   powershell.exe -NoProfile -File scripts\subagent_gateway_tray.ps1 -Open reviews
 
 param(
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [int]$PollIntervalMs = 3000,
     [string]$PreviewPath = "",
-    [ValidateSet("", "dark", "light")][string]$PreviewTheme = ""
+    [ValidateSet("", "dark", "light")][string]$PreviewTheme = "",
+    [string]$Open = ""
 )
 
 $Preview = [bool]$PreviewPath
+$OpenOnly = $PSBoundParameters.ContainsKey("Open")
 # A tray must never die on a hiccup; a preview is a check, so it must fail loudly.
 $ErrorActionPreference = if ($Preview) { "Stop" } else { "SilentlyContinue" }
 
@@ -158,7 +162,7 @@ $Launcher = Join-Path $PSScriptRoot "start_subagent_gateway.vbs"
 $RunKey   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $RunName  = "SubagentGateway"
 
-if (-not $Preview) {
+if (-not $Preview -and -not $OpenOnly) {
     # One tray per user session.
     $createdNew = $false
     $mutex = New-Object System.Threading.Mutex($true, "Global\SubagentGateway_TrayController", [ref]$createdNew)
@@ -182,6 +186,48 @@ function Resolve-GatewayExe {
     $cmd = Get-Command subagent-gateway -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     return $null
+}
+
+function Resolve-AppExe {
+    foreach ($candidate in @(
+        (Join-Path $env:USERPROFILE ".cargo\bin\subagent-app.exe"),
+        (Join-Path $RepoRoot "target\release\subagent-app.exe"),
+        (Join-Path $RepoRoot "target\debug\subagent-app.exe"))) {
+        if (Test-Path $candidate) { return $candidate }
+    }
+    $cmd = Get-Command subagent-app -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+# Show the dashboard in its own app window (subagent-app) on a page such as
+# "reviews" or "settings/providers". The app keeps one window per gateway, so
+# this focuses an open one and moves it to the page. Every menu row, the icon
+# and the notifications come through here. Without the app, use the browser.
+# No route only brings the window forward; "jobs" goes to the jobs view.
+# Returns whether the app window handled it.
+function Open-Dashboard([string]$route = "") {
+    $exe = Resolve-AppExe
+    if ($exe) {
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.WorkingDirectory = $RepoRoot
+            $psi.UseShellExecute = $false
+            $psi.Arguments = "--url `"$BaseUrl`"" + $(if ($route) { " `"$route`"" } else { "" })
+            # The token rides in the environment, not on a command line other processes can read.
+            if ($Token) { $psi.EnvironmentVariables["SUBAGENT_TOKEN"] = $Token }
+            [void][System.Diagnostics.Process]::Start($psi)
+            return $true
+        } catch {}
+    }
+    Start-Process $(if ($route -and $route -ne "jobs") { "$BaseUrl/#$route" } else { $BaseUrl })
+    return $false
+}
+
+if ($OpenOnly) {
+    # A check must fail loudly: exit 2 when the app window could not be used.
+    if (Open-Dashboard $Open) { exit 0 } else { exit 2 }
 }
 
 # ---------------------------------------------------------------------- icons
@@ -398,7 +444,7 @@ $miExit = New-MenuRow "Quit"
 [void]$menu.Items.Add($miExit)
 
 # The title row opens the dashboard too, like other tray apps' headers.
-$miTitle.Add_Click({ Start-Process $BaseUrl })
+$miTitle.Add_Click({ [void](Open-Dashboard) })
 
 # Rounded corners on the menu and its submenu, every time they open.
 $menu.Add_Opened({ [TrayNative]::RoundCorners($menu.Handle) })
@@ -425,13 +471,13 @@ function Set-ProvidersMenu($providers, [bool]$alive) {
         $row = New-MenuRow $p.name
         $row.ShortcutKeyDisplayString = $detail
         $row.Image = if ($p.api_key_warning) { $Dot.Amber } elseif (-not $isCli -and $p.models.Count -eq 0) { $Dot.Gray } else { $Dot.Green }
-        $row.Add_Click({ Start-Process "$BaseUrl/#settings/providers" }.GetNewClosure())
+        $row.Add_Click({ [void](Open-Dashboard "settings/providers") })
         [void]$items.Add($row)
     }
     if ($providers.Count -gt 0) { Add-Separator $items }
     $add = New-MenuRow ($(if ($providers.Count -eq 0) { "Add your first provider…" } else { "Manage providers…" }))
     $add.Enabled = $alive
-    $add.Add_Click({ Start-Process "$BaseUrl/#settings/providers" })
+    $add.Add_Click({ [void](Open-Dashboard "settings/providers") })
     [void]$items.Add($add)
 }
 
@@ -442,7 +488,7 @@ $tray.Icon = $IconStopped
 $tray.Text = "Subagent Gateway"
 $tray.ContextMenuStrip = $menu
 $script:LastPending = -1
-$script:BalloonTarget = $BaseUrl
+$script:BalloonTarget = ""   # the dashboard page a notification click opens
 
 function Set-Tooltip([string]$text) {
     # NotifyIcon.Text throws past 63 characters.
@@ -515,7 +561,7 @@ function Update-TrayState {
     # Say so once when new work lands in the review queue (not on startup).
     if ($state.alive -and $script:LastPending -ge 0 -and $state.pending -gt $script:LastPending) {
         $new = $state.pending - $script:LastPending
-        $script:BalloonTarget = "$BaseUrl/#reviews"
+        $script:BalloonTarget = "reviews"
         $tray.ShowBalloonTip(4000, "Ready for review",
             ("{0} subagent result{1} waiting. Click to review." -f $new, $(if ($new -eq 1) { "" } else { "s" })),
             [System.Windows.Forms.ToolTipIcon]::Info)
@@ -574,12 +620,12 @@ if ($Preview) {
 
 $tray.Add_MouseClick({
     param($s, $e)
-    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { Start-Process $BaseUrl }
+    if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) { [void](Open-Dashboard) }
 })
-$tray.Add_BalloonTipClicked({ Start-Process $script:BalloonTarget })
-$miDash.Add_Click({ Start-Process $BaseUrl })
-$miReview.Add_Click({ Start-Process "$BaseUrl/#reviews" })
-$miSettings.Add_Click({ Start-Process "$BaseUrl/#settings/providers" })
+$tray.Add_BalloonTipClicked({ [void](Open-Dashboard $script:BalloonTarget) })
+$miDash.Add_Click({ [void](Open-Dashboard) })
+$miReview.Add_Click({ [void](Open-Dashboard "reviews") })
+$miSettings.Add_Click({ [void](Open-Dashboard "settings/providers") })
 
 $miToggle.Add_Click({
     if (Test-GatewayAlive) { Stop-Gateway } else { Start-Gateway | Out-Null; Start-Sleep -Milliseconds 500 }
@@ -605,7 +651,7 @@ $miCopyMcp.Add_Click({
 }
 "@
     [System.Windows.Forms.Clipboard]::SetText($snippet)
-    $script:BalloonTarget = "$BaseUrl/#settings/connect"
+    $script:BalloonTarget = "settings/connect"
     $tray.ShowBalloonTip(2500, "MCP config copied", "Paste it into your agent's MCP settings.", [System.Windows.Forms.ToolTipIcon]::Info)
 })
 $miLog.Add_Click({

@@ -91,6 +91,13 @@ target/release/subagent run --workspace C:/Dev/my-repo "find why the tests fail 
 
 Or use the CLI on your PATH (`cargo install --path .` installs both `subagent` and `subagent-gateway`).
 
+### Windows system tray launcher
+
+On Windows, run `wscript.exe scripts\start_subagent_gateway.vbs` (or copy it to your Windows
+`Startup` folder) to run `subagent-gateway` silently in the background with a minimal,
+informative system tray icon showing live status, active job count, pending review count,
+provider summary, and one-click dashboard / review queue / MCP-config-copy actions.
+
 ## Controlling everything via CLI or MCP
 
 Every gateway capability — adding/updating providers with keys and base URLs, fetching models,

@@ -21,6 +21,9 @@ pub struct Settings {
     pub retry_backoff_ms: u64,
     pub bind: String,
     pub static_dir: PathBuf,
+    /// Environment variables that were set at startup. A setting fixed by the
+    /// environment cannot be changed from the dashboard.
+    pub env_set: Vec<String>,
 }
 
 fn parsed<T: FromStr>(name: &str, default: T) -> T {
@@ -56,6 +59,12 @@ impl Settings {
             static_dir: env::var("SUBAGENT_UI_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("ui/dist")),
+            env_set: crate::prefs::FIELDS
+                .iter()
+                .map(|field| field.env)
+                .filter(|name| env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+                .map(str::to_string)
+                .collect(),
         }
     }
 }

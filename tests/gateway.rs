@@ -1934,3 +1934,260 @@ fn install_skill_populates_all_detected_harnesses() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Dashboard settings and provider probe
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn dashboard_settings_apply_at_once_persist_and_respect_the_environment() {
+    let dir = TempDir::new().unwrap();
+    let mut settings = Settings::from_env();
+    settings.data_dir = dir.path().to_path_buf();
+    settings.gateway_token = None;
+    settings.allow_shell = false;
+    settings.default_max_turns = 50;
+    // As if SUBAGENT_PROVIDER_RETRIES had been set in the environment.
+    settings.env_set = vec!["SUBAGENT_PROVIDER_RETRIES".into()];
+    let state = AppState::new(settings.clone()).unwrap();
+    let url = start_fake(subagent_gateway::api::router(state.clone())).await;
+    let http = reqwest::Client::new();
+
+    // A change applies to the next job without a restart.
+    let response = http
+        .patch(format!("{url}/settings"))
+        .json(&json!({ "allow_shell": true, "default_max_turns": 7 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let field = |key: &str| {
+        body["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == key)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(field("allow_shell")["value"], true);
+    assert_eq!(field("default_max_turns")["value"], 7);
+    assert_eq!(field("provider_retries")["locked"], true);
+    assert!(state.tunables().allow_shell);
+    assert_eq!(state.tunables().default_max_turns, 7);
+
+    // A setting fixed by the environment refuses changes, and nothing else changes with it.
+    let response = http
+        .patch(format!("{url}/settings"))
+        .json(&json!({ "default_max_turns": 9, "provider_retries": 5 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(state.tunables().default_max_turns, 7);
+
+    // Out-of-range and wrong-type values are rejected with a reason.
+    let response = http
+        .patch(format!("{url}/settings"))
+        .json(&json!({ "default_max_turns": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value = response.json().await.unwrap();
+    assert!(error["detail"].as_str().unwrap().contains("default_max_turns"));
+
+    // A restart-only setting reports that it waits for a restart.
+    let body: Value = http
+        .patch(format!("{url}/settings"))
+        .json(&json!({ "max_parallel": 9 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let max_parallel = body["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "max_parallel")
+        .unwrap()
+        .clone();
+    assert_eq!(max_parallel["pending_restart"], true);
+
+    // Saved values survive a restart; `null` resets one to its default.
+    let restarted = AppState::new(settings.clone()).unwrap();
+    assert!(restarted.tunables().allow_shell);
+    assert_eq!(restarted.tunables().max_parallel, 9);
+    restarted
+        .prefs
+        .update(json!({ "allow_shell": null }).as_object().unwrap())
+        .unwrap();
+    assert!(!AppState::new(settings).unwrap().tunables().allow_shell);
+}
+
+#[tokio::test]
+async fn probe_tries_a_provider_without_saving_it() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let url = start_fake(subagent_gateway::api::router(state.clone())).await;
+    let fake = start_fake(make_fake_app(true, false, false, false)).await;
+    let http = reqwest::Client::new();
+
+    let body: Value = http
+        .post(format!("{url}/providers/probe"))
+        .json(&json!({ "base_url": format!("{fake}/v1") }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["detected_protocol"], "openai_chat");
+    assert!(body["models"].as_array().unwrap().iter().any(|m| m == "model-a"));
+    assert!(state.registry.list().is_empty(), "a probe must not save anything");
+
+    // An unreachable server says so in words, as a 200 with ok=false.
+    let body: Value = http
+        .post(format!("{url}/providers/probe"))
+        .json(&json!({ "base_url": "http://127.0.0.1:9/v1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["message"].as_str().unwrap().contains("could not connect"), "{body}");
+
+    // A refused key fails the test, even though the chat route answered.
+    let guarded = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad key" }))) }),
+        )
+        .route("/v1/chat/completions", post(chat_handler));
+    let guarded = start_fake(guarded).await;
+    let body: Value = http
+        .post(format!("{url}/providers/probe"))
+        .json(&json!({ "base_url": format!("{guarded}/v1"), "api_key": "wrong" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("check the API key"), "{body}");
+
+    // A CLI provider checks that its program exists.
+    let body: Value = http
+        .post(format!("{url}/providers/probe"))
+        .json(&json!({ "protocol": "cli", "command": ["definitely-not-a-real-program-xyz"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["ok"], false);
+    assert!(body["message"].as_str().unwrap().contains("not on PATH"), "{body}");
+}
+
+#[tokio::test]
+async fn probe_never_ships_a_saved_or_arbitrary_secret_to_a_new_url() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let url = start_fake(subagent_gateway::api::router(state.clone())).await;
+    // Records the Authorization header of every /models request.
+    let seen: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+    let log = seen.clone();
+    let spy = Router::new().route(
+        "/v1/models",
+        get(move |headers: HeaderMap| {
+            let log = log.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                log.lock().unwrap().push(auth);
+                Json(json!({ "data": [{ "id": "m" }] }))
+            }
+        }),
+    );
+    let spy = start_fake(spy).await;
+    let mut saved = add_provider(&state, "cloud", "https://saved.invalid/v1", "openai_chat", &["m"]);
+    saved.api_key = Some("saved-secret".into());
+    state.registry.upsert(saved).unwrap();
+    let http = reqwest::Client::new();
+    let probe = |body: Value| {
+        let http = http.clone();
+        let url = url.clone();
+        async move { http.post(format!("{url}/providers/probe")).json(&body).send().await.unwrap() }
+    };
+
+    // A new URL does not get the saved key.
+    probe(json!({ "name": "cloud", "base_url": format!("{spy}/v1") })).await;
+    // "No key" (an empty key) sends none, even for a saved provider.
+    probe(json!({ "name": "cloud", "base_url": format!("{spy}/v1"), "api_key": "" })).await;
+    let headers = seen.lock().unwrap().clone();
+    assert!(!headers.is_empty());
+    assert!(headers.iter().all(|h| !h.contains("saved-secret")), "{headers:?}");
+
+    // Only *_API_KEY variables, or ones saved providers use, may be read.
+    std::env::set_var("PROBE_TEST_SECRET", "do-not-send");
+    let response = probe(json!({ "base_url": format!("{spy}/v1"), "api_key_env": "PROBE_TEST_SECRET" })).await;
+    std::env::remove_var("PROBE_TEST_SECRET");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(seen.lock().unwrap().iter().all(|h| !h.contains("do-not-send")));
+}
+
+#[tokio::test]
+async fn null_clears_a_providers_timeout_and_max_tokens() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let url = start_fake(subagent_gateway::api::router(state.clone())).await;
+    let mut provider = add_provider(&state, "p", "https://p.invalid/v1", "openai_chat", &["m"]);
+    provider.max_tokens = Some(4096);
+    state.registry.upsert(provider).unwrap();
+    let http = reqwest::Client::new();
+
+    // Absent keeps both values.
+    http.patch(format!("{url}/providers/p")).json(&json!({ "default_model": "m" })).send().await.unwrap();
+    let kept = state.registry.get("p").unwrap();
+    assert_eq!(kept.timeout_s, Some(30.0));
+    assert_eq!(kept.max_tokens, Some(4096));
+
+    // null clears them.
+    let response = http
+        .patch(format!("{url}/providers/p"))
+        .json(&json!({ "timeout_s": null, "max_tokens": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cleared = state.registry.get("p").unwrap();
+    assert_eq!(cleared.timeout_s, None);
+    assert_eq!(cleared.max_tokens, None);
+}
+
+#[test]
+fn a_whole_number_written_with_a_decimal_point_is_accepted() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("settings.json"), r#"{ "max_parallel": 6.0 }"#).unwrap();
+    let mut settings = Settings::from_env();
+    settings.data_dir = dir.path().to_path_buf();
+    settings.env_set.clear();
+    let state = AppState::new(settings).expect("a 6.0 in settings.json must not stop startup");
+    assert_eq!(state.tunables().max_parallel, 6);
+    state
+        .prefs
+        .update(json!({ "default_max_turns": 9.0 }).as_object().unwrap())
+        .expect("9.0 is a whole number");
+    assert_eq!(state.tunables().default_max_turns, 9);
+}

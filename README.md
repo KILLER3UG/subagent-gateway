@@ -93,10 +93,28 @@ Or use the CLI on your PATH (`cargo install --path .` installs both `subagent` a
 
 ### Windows system tray launcher
 
-On Windows, run `wscript.exe scripts\start_subagent_gateway.vbs` (or copy it to your Windows
-`Startup` folder) to run `subagent-gateway` silently in the background with a minimal,
-informative system tray icon showing live status, active job count, pending review count,
-provider summary, and one-click dashboard / review queue / MCP-config-copy actions.
+On Windows, run `wscript.exe scripts\start_subagent_gateway.vbs` to run `subagent-gateway`
+silently in the background with a tray icon. The icon shows the state at a glance (green idle,
+amber with a count while jobs run, gold when work waits for review, red when stopped); a
+notification appears when new results land in the review queue. Its menu follows the Windows
+light/dark theme and has: status, Open dashboard, Review queue, Settings…, a Providers submenu
+(each provider's health and default model), Start/Stop/Restart, Copy MCP config, Open log,
+**Start with Windows**, and Quit. Stop only stops the gateway on the tray's own port.
+
+To check the menu's look without starting anything, render it to a PNG:
+`powershell -File scripts\subagent_gateway_tray.ps1 -PreviewPath menu.png -PreviewTheme dark`.
+
+### Settings in the dashboard
+
+Open **Settings** (bottom of the sidebar, or the gear in the top bar):
+
+- **Providers**: add one from a preset (OpenAI, Anthropic, Gemini, OpenRouter, LM Studio, Ollama,
+  Claude Code, Codex, Gemini CLI) or any custom API; **Test** the connection, **Fetch available
+  models** and pick which ones to offer, star the default, edit or delete. **Find local servers**
+  looks for LM Studio and Ollama on this machine.
+- **Gateway**: parallel jobs, turn limit, timeouts, retries, and permissions (shell, private
+  fetch, CLI providers). Changes apply to the next job; *Jobs at once* applies after a restart.
+- **Connect agents**: copyable MCP config, CLI and HTTP snippets.
 
 ## Controlling everything via CLI or MCP
 
@@ -328,6 +346,8 @@ the built-in MCP server (`subagent mcp`).
 | GET/POST | `/providers` | list / upsert a provider (auto-detects protocol + models) |
 | GET/PATCH/DELETE | `/providers/{name}` | inspect / update / remove a provider |
 | POST | `/providers/{name}/detect?replace=` | re-run detection and model discovery |
+| POST | `/providers/probe` | try a provider without saving it `{name?, base_url?, api_key?, api_key_env?, protocol?, command?}`: `{ok, detected_protocol, models, message}`; `name` reuses a saved provider's key |
+| GET/PATCH | `/settings` | runtime settings with their env lock and restart state; PATCH `{key: value}` (`null` resets) |
 | GET | `/models` | flat list of provider/models |
 | POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, max_turns?, timeout_s?, label?}`; the reply's `review_key` is needed to review it, and `warnings` lists other jobs in the same folder |
 | GET | `/jobs?status=&limit=` | list jobs |
@@ -343,22 +363,24 @@ the built-in MCP server (`subagent mcp`).
 
 ## Configuration
 
-Environment variables (or a `.env` file):
+Environment variables (or a `.env` file). The settings marked † can also be changed from the
+dashboard (Settings → Gateway), which saves them to `data/settings.json`. An environment
+variable wins over that file: a setting it fixes shows as locked in the dashboard.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `SUBAGENT_BIND` | `127.0.0.1:8077` | listen address |
 | `SUBAGENT_DATA_DIR` | `data` | providers.json, sessions.db, workspaces |
 | `SUBAGENT_UI_DIR` | `ui/dist` | built dashboard |
-| `SUBAGENT_MAX_PARALLEL` | `4` | concurrent subagents |
-| `SUBAGENT_MAX_TURNS` | `50` | model turns per subagent |
-| `SUBAGENT_PROVIDER_TIMEOUT` | `300` | seconds per model reply, unless the job or provider sets `timeout_s` |
-| `SUBAGENT_PROVIDER_RETRIES` | `2` | extra attempts after a transient provider failure |
-| `SUBAGENT_RETRY_BACKOFF_MS` | `2000` | wait before the first retry; doubles each time (max 60s) |
-| `SUBAGENT_ALLOW_SHELL` | `0` | expose the `run_command` tool |
-| `SUBAGENT_ALLOW_CLI_PROVIDERS` | `1` | allow registering `protocol: "cli"` providers (`0` to disable) |
-| `SUBAGENT_ALLOW_PRIVATE_FETCH` | `0` | allow `web_fetch` to reach loopback/private IPs (`0` blocks SSRF) |
-| `SUBAGENT_SHELL_TIMEOUT` | `120` | seconds per command |
+| `SUBAGENT_MAX_PARALLEL` † | `4` | concurrent subagents |
+| `SUBAGENT_MAX_TURNS` † | `50` | model turns per subagent |
+| `SUBAGENT_PROVIDER_TIMEOUT` † | `300` | seconds per model reply, unless the job or provider sets `timeout_s` |
+| `SUBAGENT_PROVIDER_RETRIES` † | `2` | extra attempts after a transient provider failure |
+| `SUBAGENT_RETRY_BACKOFF_MS` † | `2000` | wait before the first retry; doubles each time (max 60s) |
+| `SUBAGENT_ALLOW_SHELL` † | `0` | expose the `run_command` tool |
+| `SUBAGENT_ALLOW_CLI_PROVIDERS` † | `1` | allow registering `protocol: "cli"` providers (`0` to disable) |
+| `SUBAGENT_ALLOW_PRIVATE_FETCH` † | `0` | allow `web_fetch` to reach loopback/private IPs (`0` blocks SSRF) |
+| `SUBAGENT_SHELL_TIMEOUT` † | `120` | seconds per command |
 | `GATEWAY_TOKEN` | unset | require `Authorization: Bearer …` on API calls (also read by CLI & dashboard prompt) |
 
 ## Security notes

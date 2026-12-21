@@ -47,6 +47,57 @@ export interface Provider {
   timeout_s: number | null;
   api_key_source: string | null;
   api_key_warning: string | null;
+  command: string[] | null;
+  max_tokens: number | null;
+}
+
+/** Body for POST /providers and PATCH /providers/{name}. Omitted keys keep their value. */
+export interface ProviderInput {
+  name?: string;
+  base_url?: string;
+  /** The key itself; "" removes a stored key. */
+  api_key?: string;
+  /** Name of the environment variable that holds the key. */
+  api_key_env?: string;
+  protocol?: string;
+  models?: string[];
+  default_model?: string;
+  /** `null` returns to the gateway default. */
+  timeout_s?: number | null;
+  command?: string[];
+  /** `null` returns to the provider default. */
+  max_tokens?: number | null;
+}
+
+export interface ProbeResult {
+  ok: boolean;
+  detected_protocol: string | null;
+  models: string[];
+  message: string;
+}
+
+export interface SettingField {
+  key: string;
+  env: string;
+  kind: "bool" | "int" | "float";
+  min: number | null;
+  max: number | null;
+  value: boolean | number;
+  default: boolean | number;
+  customized: boolean;
+  locked: boolean;
+  restart: boolean;
+  pending_restart: boolean;
+}
+
+export interface GatewaySettings {
+  version: string;
+  bind: string;
+  data_dir: string;
+  providers_file: string;
+  settings_file: string;
+  token_required: boolean;
+  fields: SettingField[];
 }
 
 export interface GatewayEvent {

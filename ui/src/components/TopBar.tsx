@@ -1,4 +1,5 @@
 import type { View } from "../App";
+import { GearIcon } from "./icons";
 
 interface Props {
   filterLabel: string;
@@ -10,6 +11,8 @@ interface Props {
   onView: (view: View) => void;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
+  settingsLabel: string;
+  onSettings: () => void;
 }
 
 function PanelIcon() {
@@ -31,6 +34,8 @@ export default function TopBar({
   onView,
   sidebarOpen,
   onToggleSidebar,
+  settingsLabel,
+  onSettings,
 }: Props) {
   return (
     <header className="topbar">
@@ -42,6 +47,13 @@ export default function TopBar({
         >
           <PanelIcon />
         </button>
+        {view === "settings" ? (
+          <div className="crumbs">
+            <span>Settings</span>
+            <span className="crumb-sep">/</span>
+            <span className="crumb-here">{settingsLabel}</span>
+          </div>
+        ) : (
         <div className="view-switch" role="tablist" aria-label="View">
           <button role="tab" aria-selected={view === "jobs"} className={view === "jobs" ? "on" : ""} onClick={() => onView("jobs")}>
             Subagents
@@ -56,6 +68,7 @@ export default function TopBar({
             {pendingReviews > 0 && <span className="view-badge">{pendingReviews}</span>}
           </button>
         </div>
+        )}
         {view === "jobs" && (
           <span className="filter-pill">
             <span className="pill-dot" />
@@ -76,6 +89,11 @@ export default function TopBar({
           <span className={`live-dot ${connected ? "on" : "off"}`} />
           {connected ? "live" : "offline"}
         </span>
+        {view !== "settings" && (
+          <button className="panel-toggle" onClick={onSettings} title="Settings" aria-label="Settings">
+            <GearIcon />
+          </button>
+        )}
       </div>
     </header>
   );

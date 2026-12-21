@@ -6,10 +6,10 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::dto::{ProviderIn, ProviderOut};
+use crate::dto::{nullable, ProviderIn, ProviderOut};
 use crate::error::{AppError, AppResult};
 use crate::providers::adapters::{api_key, key_source};
-use crate::providers::detect::{detect_protocol, discover_models};
+use crate::providers::detect::{detect_protocol, discover_models, models_json_checked, parse_models};
 use crate::providers::Provider;
 use crate::state::AppState;
 
@@ -170,9 +170,10 @@ async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> A
             .unwrap_or_else(|| "auto".into()),
         models,
         default_model,
-        timeout_s: body
-            .timeout_s
-            .or_else(|| existing.as_ref().and_then(|p| p.timeout_s)),
+        timeout_s: match body.timeout_s {
+            Some(value) => value,
+            None => existing.as_ref().and_then(|p| p.timeout_s),
+        },
         detected_protocol: if base_url_changed {
             None
         } else {
@@ -181,12 +182,13 @@ async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> A
         command: body
             .command
             .or_else(|| existing.as_ref().and_then(|p| p.command.clone())),
-        max_tokens: body
-            .max_tokens
-            .or_else(|| existing.as_ref().and_then(|p| p.max_tokens)),
+        max_tokens: match body.max_tokens {
+            Some(value) => value,
+            None => existing.as_ref().and_then(|p| p.max_tokens),
+        },
     };
 
-    let allow_cli = state.settings.allow_cli_providers;
+    let allow_cli = state.tunables().allow_cli_providers;
     validate(&provider, allow_cli)?;
     let needs_enrich = run_enrich
         || existing.is_none()
@@ -226,12 +228,12 @@ pub struct ProviderPatch {
     pub models: Option<Vec<String>>,
     #[serde(default)]
     pub default_model: Option<String>,
-    #[serde(default)]
-    pub timeout_s: Option<f64>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub timeout_s: Option<Option<f64>>,
     #[serde(default)]
     pub command: Option<Vec<String>>,
-    #[serde(default)]
-    pub max_tokens: Option<u32>,
+    #[serde(default, deserialize_with = "nullable")]
+    pub max_tokens: Option<Option<u32>>,
 }
 
 pub async fn patch_one(
@@ -296,4 +298,190 @@ pub async fn models(State(state): State<AppState>) -> Json<Vec<Value>> {
         }
     }
     Json(rows)
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProbeIn {
+    /// An existing provider to start from, so its stored key is reused.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
+}
+
+/// A probe sends the key to a URL its caller picks, so it may read only
+/// variables that look like API keys, or ones saved providers already use:
+/// never an arbitrary secret from the gateway's environment.
+fn probe_may_read_env(state: &AppState, name: &str) -> bool {
+    name.to_ascii_uppercase().ends_with("_API_KEY")
+        || state.registry.secret_env_vars().iter().any(|used| used == name)
+}
+
+/// The first `program` on PATH, trying Windows' executable extensions too.
+fn find_on_path(program: &str) -> Option<std::path::PathBuf> {
+    let candidate = std::path::Path::new(program);
+    if candidate.components().count() > 1 {
+        return candidate.is_file().then(|| candidate.to_path_buf());
+    }
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+            .split(';')
+            .map(|ext| ext.to_ascii_lowercase())
+            .chain(std::iter::once(String::new()))
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        exts.iter()
+            .map(|ext| dir.join(format!("{program}{ext}")))
+            .find(|full| full.is_file())
+    })
+}
+
+/// Try a provider without saving it: can the gateway reach it, which
+/// protocol does it speak, and which models does it list?
+pub async fn probe(
+    State(state): State<AppState>,
+    Json(body): Json<ProbeIn>,
+) -> AppResult<Json<Value>> {
+    let existing = body
+        .name
+        .as_deref()
+        .and_then(|name| state.registry.get(name).ok());
+    let mut provider = existing.unwrap_or_else(|| Provider {
+        name: body.name.clone().unwrap_or_else(|| "probe".into()),
+        base_url: String::new(),
+        api_key: None,
+        api_key_env: None,
+        protocol: "auto".into(),
+        models: Vec::new(),
+        default_model: None,
+        timeout_s: None,
+        detected_protocol: None,
+        command: None,
+        max_tokens: None,
+    });
+    if let Some(url) = body.base_url {
+        let url = url.trim().to_string();
+        if url != provider.base_url {
+            // A saved key goes only to the URL it was saved for: a probe of a
+            // new URL must name its key itself, so it cannot ship one elsewhere.
+            provider.detected_protocol = None;
+            provider.api_key = None;
+            provider.api_key_env = None;
+        }
+        provider.base_url = url;
+    }
+    match (body.api_key, body.api_key_env) {
+        // An empty key means "no key", as when saving.
+        (Some(key), _) if key.is_empty() => {
+            provider.api_key = None;
+            provider.api_key_env = None;
+        }
+        (Some(key), _) => {
+            provider.api_key = Some(key);
+            provider.api_key_env = None;
+        }
+        (None, Some(env)) if !env.trim().is_empty() => {
+            let env = env.trim().trim_start_matches('$').to_string();
+            if !probe_may_read_env(&state, &env) {
+                return Err(AppError::BadRequest(format!(
+                    "Test reads only variables named *_API_KEY or ones a saved provider uses; \
+                     {env} is neither. Rename it, or save the provider to use it."
+                )));
+            }
+            provider.api_key = None;
+            provider.api_key_env = Some(env);
+        }
+        _ => {}
+    }
+    if let Some(protocol) = body.protocol {
+        if !VALID_PROTOCOLS.contains(&protocol.as_str()) {
+            return Err(AppError::BadRequest(format!("unknown protocol '{protocol}'")));
+        }
+        provider.protocol = protocol;
+    }
+    if body.command.is_some() {
+        provider.command = body.command;
+    }
+
+    if provider.protocol == "cli" {
+        let program = provider
+            .command
+            .as_ref()
+            .and_then(|command| command.first())
+            .cloned()
+            .unwrap_or_default();
+        if program.is_empty() {
+            return Ok(Json(json!({
+                "ok": false, "detected_protocol": "cli", "models": [],
+                "message": "add the command to run, e.g. claude -p",
+            })));
+        }
+        let found = find_on_path(&program);
+        return Ok(Json(json!({
+            "ok": found.is_some(),
+            "detected_protocol": "cli",
+            "models": [],
+            "message": match found {
+                Some(path) => format!("found {}", path.display()),
+                None => format!("{program} is not on PATH; install it or use its full path"),
+            },
+        })));
+    }
+    if provider.base_url.is_empty() {
+        return Err(AppError::BadRequest("base_url is required".into()));
+    }
+    if let Err(error) = api_key(&provider) {
+        return Ok(Json(json!({
+            "ok": false, "detected_protocol": null, "models": [],
+            "message": error.to_string(),
+        })));
+    }
+    let listing = models_json_checked(&provider).await;
+    // A server that never answered will not answer the route probes either:
+    // skip them so a scan of stopped local servers comes back at once.
+    if let Err(error) = &listing {
+        if error.status.is_none() {
+            return Ok(Json(json!({
+                "ok": false, "detected_protocol": null, "models": [],
+                "message": error.message,
+            })));
+        }
+    }
+    let detected = detect_protocol(&provider).await;
+    let (models, listing_error) = match listing {
+        Ok(data) => (parse_models(&data), None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    // A refused key fails the test even when a chat route answered: the
+    // route only proves the server exists, not that this key works there.
+    let auth_failed = listing_error.as_ref().is_some_and(|error| error.is_auth());
+    let ok = !auth_failed && (detected.is_some() || !models.is_empty());
+    let message = match (&detected, &listing_error, models.len()) {
+        (_, Some(error), _) if auth_failed => error.message.clone(),
+        (Some(protocol), None, count) => format!("connected · {protocol} · {count} models"),
+        (Some(protocol), Some(error), _) => {
+            format!("speaks {protocol}, but the model list failed: {}", error.message)
+        }
+        (None, None, count) => format!("listed {count} models, but no known chat route answered"),
+        (None, Some(error), _) => error.message.clone(),
+    };
+    Ok(Json(json!({
+        "ok": ok,
+        "detected_protocol": detected,
+        "models": models,
+        "message": message,
+    })))
 }

@@ -49,7 +49,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         .resolve(request.provider.as_deref(), request.model.as_deref())?;
     let job_id = Uuid::new_v4().simple().to_string();
     let workspace = prepare_workspace(state, request.workspace.as_deref(), &job_id)?;
-    let max_turns = request.max_turns.unwrap_or(state.settings.default_max_turns);
+    let max_turns = request.max_turns.unwrap_or(state.tunables().default_max_turns);
     let timeout_s = request.timeout_s.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
 
     state.store.create_job(
@@ -141,7 +141,7 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     let max_turns = job
         .max_turns
-        .unwrap_or(state.settings.default_max_turns as i64)
+        .unwrap_or(state.tunables().default_max_turns as i64)
         .max(1) as u32;
     let cancel = Arc::new(AtomicBool::new(false));
     state
@@ -530,17 +530,18 @@ async fn execute_job(
     // The job's own timeout wins, then the provider's, then the gateway's.
     provider.timeout_s = timeout_s
         .or(provider.timeout_s)
-        .or(Some(state.settings.provider_timeout_s));
+        .or(Some(state.tunables().provider_timeout_s));
+    let tunables = state.tunables();
     let retry = RetryPolicy {
-        retries: state.settings.provider_retries,
-        backoff: std::time::Duration::from_millis(state.settings.retry_backoff_ms),
+        retries: tunables.provider_retries,
+        backoff: std::time::Duration::from_millis(tunables.retry_backoff_ms),
     };
 
     let available = build_tools(&ToolContext {
         workspace: workspace.to_path_buf(),
-        allow_shell: state.settings.allow_shell,
-        allow_private_fetch: state.settings.allow_private_fetch,
-        shell_timeout_s: state.settings.shell_timeout_s,
+        allow_shell: tunables.allow_shell,
+        allow_private_fetch: tunables.allow_private_fetch,
+        shell_timeout_s: tunables.shell_timeout_s,
         secret_env_vars: state.registry.secret_env_vars(),
         cancel: Some(cancel.clone()),
         writes: writes.clone(),

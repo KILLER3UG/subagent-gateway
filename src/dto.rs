@@ -1,5 +1,14 @@
 //! API request/response shapes shared by the HTTP layer and the job engine.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+/// Tell "absent" (keep the stored value) from `null` (clear it).
+pub fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JobRequest {
@@ -42,13 +51,15 @@ pub struct ProviderIn {
     pub models: Option<Vec<String>>,
     #[serde(default)]
     pub default_model: Option<String>,
-    #[serde(default)]
-    pub timeout_s: Option<f64>,
+    /// Absent keeps the stored value; `null` returns to the gateway default.
+    #[serde(default, deserialize_with = "nullable")]
+    pub timeout_s: Option<Option<f64>>,
     /// For `cli` providers: program + fixed args; the task is appended as the last argument.
     #[serde(default)]
     pub command: Option<Vec<String>>,
-    #[serde(default)]
-    pub max_tokens: Option<u32>,
+    /// Absent keeps the stored value; `null` returns to the provider default.
+    #[serde(default, deserialize_with = "nullable")]
+    pub max_tokens: Option<Option<u32>>,
 }
 
 #[derive(Debug, Clone, Serialize)]

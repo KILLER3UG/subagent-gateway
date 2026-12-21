@@ -18,27 +18,71 @@ fn headers(provider: &Provider) -> Vec<(&'static str, String)> {
     headers
 }
 
-async fn models_json(provider: &Provider) -> Option<Value> {
+/// Why a `/models` listing could not be read.
+#[derive(Debug, Clone)]
+pub struct ListingError {
+    /// The HTTP status when the server answered; `None` when it never did.
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl ListingError {
+    fn new(status: Option<u16>, message: String) -> Self {
+        Self { status, message }
+    }
+
+    /// The key was refused: the provider will not work as configured.
+    pub fn is_auth(&self) -> bool {
+        matches!(self.status, Some(401 | 403))
+    }
+}
+
+/// The provider's `/models` listing, or a short reason it could not be read.
+pub async fn models_json_checked(provider: &Provider) -> Result<Value, ListingError> {
     if provider.base_url.is_empty() {
-        return None;
+        return Err(ListingError::new(None, "no base URL".into()));
     }
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
-    let mut request = client().get(url).timeout(Duration::from_secs(15));
+    let mut request = client().get(&url).timeout(Duration::from_secs(15));
     for (name, value) in headers(provider) {
         request = request.header(name, value);
     }
-    let response = request.send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+    let response = request.send().await.map_err(|error| {
+        ListingError::new(
+            None,
+            if error.is_timeout() {
+                format!("timed out reaching {url}")
+            } else if error.is_connect() {
+                format!("could not connect to {url}: is the server running?")
+            } else {
+                format!("request to {url} failed: {error}")
+            },
+        )
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let hint = match status.as_u16() {
+            401 | 403 => ": check the API key",
+            404 => ": this server has no /models route; add model ids by hand",
+            _ => "",
+        };
+        return Err(ListingError::new(
+            Some(status.as_u16()),
+            format!("{url} answered {status}{hint}"),
+        ));
     }
-    response.json().await.ok()
+    response
+        .json()
+        .await
+        .map_err(|_| ListingError::new(Some(status.as_u16()), format!("{url} did not return JSON")))
+}
+
+async fn models_json(provider: &Provider) -> Option<Value> {
+    models_json_checked(provider).await.ok()
 }
 
 /// Model ids from either the OpenAI (`data[].id`) or Gemini (`models[].name`) listing shape.
-pub async fn discover_models(provider: &Provider) -> Vec<String> {
-    let Some(data) = models_json(provider).await else {
-        return Vec::new();
-    };
+pub fn parse_models(data: &Value) -> Vec<String> {
     let mut models = Vec::new();
     if let Some(items) = data.get("data").and_then(Value::as_array) {
         for item in items {
@@ -57,6 +101,13 @@ pub async fn discover_models(provider: &Provider) -> Vec<String> {
     models.sort();
     models.dedup();
     models
+}
+
+pub async fn discover_models(provider: &Provider) -> Vec<String> {
+    match models_json(provider).await {
+        Some(data) => parse_models(&data),
+        None => Vec::new(),
+    }
 }
 
 async fn probe(provider: &Provider, url: &str) -> bool {

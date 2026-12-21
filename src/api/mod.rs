@@ -1,6 +1,7 @@
 //! HTTP API and the static dashboard.
 pub mod jobs;
 pub mod providers;
+pub mod settings;
 pub mod sse;
 
 use axum::extract::{Request, State};
@@ -23,7 +24,12 @@ pub fn router(state: AppState) -> Router {
                 .patch(providers::patch_one)
                 .delete(providers::delete_one),
         )
+        .route("/providers/probe", post(providers::probe))
         .route("/providers/{name}/detect", post(providers::detect_one))
+        .route(
+            "/settings",
+            get(settings::get_settings).patch(settings::patch_settings),
+        )
         .route("/models", get(providers::models))
         .route("/jobs", get(jobs::list).post(jobs::create))
         .route("/jobs/{id}", get(jobs::get_one))

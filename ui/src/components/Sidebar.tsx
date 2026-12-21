@@ -1,5 +1,6 @@
 import type { View } from "../App";
 import type { JobStatus, Provider } from "../types";
+import { GearIcon } from "./icons";
 
 export type Filter = "all" | JobStatus;
 
@@ -16,6 +17,7 @@ interface Props {
   view: View;
   pendingReviews: number;
   onReviews: () => void;
+  onSettings: () => void;
 }
 
 const STATUS_ROWS: Array<{ value: Filter; label: string; dot: string }> = [
@@ -40,6 +42,7 @@ export default function Sidebar({
   view,
   pendingReviews,
   onReviews,
+  onSettings,
 }: Props) {
   return (
     <aside className="sidebar">
@@ -103,12 +106,26 @@ export default function Sidebar({
         </>
       )}
 
+      {providers.length === 0 && (
+        <>
+          <div className="divider" />
+          <button className="nav-row nav-cta" onClick={onSettings}>
+            <span className="nav-glyph" aria-hidden>
+              +
+            </span>
+            <span className="nav-label">Add a provider</span>
+          </button>
+        </>
+      )}
+
       <div className="sidebar-foot">
-        <div className="avatar">◈</div>
-        <div className="foot-text">
-          <span className="foot-name">local</span>
-          <span className="foot-sub">v0.1.0</span>
-        </div>
+        <button className="nav-row foot-settings" onClick={onSettings}>
+          <span className="nav-icon">
+            <GearIcon />
+          </span>
+          <span className="nav-label">Settings</span>
+          <span className="nav-count">v0.1.0</span>
+        </button>
       </div>
     </aside>
   );

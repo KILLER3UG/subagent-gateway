@@ -4,11 +4,24 @@ import type { GatewayEvent, Job, JobDetail, JobEvent, JobStatus, Provider, Revie
 import JobCard from "./components/JobCard";
 import JobChat from "./components/JobChat";
 import ReviewView from "./components/ReviewView";
+import Settings, { SECTIONS, SettingsNav } from "./components/Settings";
+import type { SettingsSection } from "./components/Settings";
 import Sidebar from "./components/Sidebar";
 import type { Filter } from "./components/Sidebar";
 import TopBar from "./components/TopBar";
 
-export type View = "jobs" | "reviews";
+export type View = "jobs" | "reviews" | "settings";
+
+function viewFromHash(): View {
+  const hash = window.location.hash;
+  if (hash.startsWith("#settings")) return "settings";
+  return hash === "#reviews" ? "reviews" : "jobs";
+}
+
+function sectionFromHash(): SettingsSection {
+  const part = window.location.hash.split("/")[1];
+  return SECTIONS.some((s) => s.id === part) ? (part as SettingsSection) : "providers";
+}
 
 export interface JobView extends Job {
   events: JobEvent[];
@@ -34,9 +47,15 @@ export default function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [now, setNow] = useState(Date.now());
-  const [view, setView] = useState<View>(() =>
-    window.location.hash === "#reviews" ? "reviews" : "jobs",
-  );
+  const [view, setView] = useState<View>(viewFromHash);
+  const [section, setSection] = useState<SettingsSection>(sectionFromHash);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<number | undefined>(undefined);
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
   const [reviews, setReviews] = useState<ReviewSummary[]>([]);
   // Bumped on every job or review event, so an open report reloads.
   const [reviewVersion, setReviewVersion] = useState(0);
@@ -48,11 +67,45 @@ export default function App() {
   selectedRef.current = selected;
 
   useEffect(() => {
-    const hash = view === "reviews" ? "#reviews" : "";
+    const hash = view === "reviews" ? "#reviews" : view === "settings" ? `#settings/${section}` : "";
     if (window.location.hash !== hash) {
       history.replaceState(null, "", `${window.location.pathname}${window.location.search}${hash}`);
     }
-  }, [view]);
+  }, [view, section]);
+
+  // Links such as the tray's "Settings…" change the hash of an open tab.
+  useEffect(() => {
+    const onHash = () => {
+      setView(viewFromHash());
+      setSection(sectionFromHash());
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    if (authRequired) return;
+    api
+      .settings()
+      .then((s) => setVersion(s.version))
+      .catch(() => {});
+  }, [authRequired, authVersion]);
+
+  const refreshProviders = useCallback(async () => {
+    try {
+      setProviders(await api.providers());
+    } catch {
+      // The next refresh retries.
+    }
+  }, []);
+
+  const openSettings = (next: SettingsSection = "providers") => {
+    setSection(next);
+    setView("settings");
+    setSelected(null);
+    setDetail(null);
+  };
 
   const refreshReviews = useCallback(async () => {
     try {
@@ -210,6 +263,9 @@ export default function App() {
 
   return (
     <div className={`app ${sidebarOpen ? "" : "sidebar-closed"}`}>
+      {view === "settings" ? (
+        <SettingsNav section={section} onSection={setSection} onBack={() => setView("jobs")} version={version} />
+      ) : (
       <Sidebar
         filter={filter}
         counts={counts}
@@ -234,7 +290,9 @@ export default function App() {
           closeChat();
         }}
         onRefresh={() => void refresh()}
+        onSettings={() => openSettings()}
       />
+      )}
 
       <div className="main">
         <TopBar
@@ -250,6 +308,8 @@ export default function App() {
           }}
           sidebarOpen={sidebarOpen}
           onToggleSidebar={() => setSidebarOpen((open) => !open)}
+          settingsLabel={SECTIONS.find((s) => s.id === section)?.label ?? ""}
+          onSettings={() => openSettings()}
         />
 
         {authRequired ? (
@@ -301,6 +361,8 @@ export default function App() {
               void refreshOne(id);
             }}
           />
+        ) : view === "settings" ? (
+          <Settings section={section} providers={providers} onProvidersChanged={refreshProviders} onToast={showToast} />
         ) : view === "reviews" ? (
           <ReviewView
             summaries={reviews}
@@ -320,14 +382,31 @@ export default function App() {
                   ))}
                   {visible.length === 0 && (
                     <div className="empty">
-                      <h2>{all.length === 0 ? "No subagents yet" : "No matching jobs"}</h2>
-                      <p>
-                        {all.length === 0
-                          ? "Start one from a harness or the CLI:"
-                          : "Try a different filter."}
-                      </p>
-                      {all.length === 0 && (
-                        <code>subagent run --workspace ./my-repo "..."</code>
+                      {all.length === 0 && providers.length === 0 ? (
+                        <>
+                          <h2>Add a provider to get started</h2>
+                          <p>Subagents run on the models you connect: an API, a local server, or a CLI like Claude Code.</p>
+                          <button className="st-btn st-btn-primary" onClick={() => openSettings("providers")}>
+                            Add provider
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <h2>{all.length === 0 ? "No subagents yet" : "No matching jobs"}</h2>
+                          <p>
+                            {all.length === 0
+                              ? "Start one from a harness or the CLI:"
+                              : "Try a different filter."}
+                          </p>
+                          {all.length === 0 && (
+                            <>
+                              <code>subagent run --workspace ./my-repo "..."</code>
+                              <button className="st-link" onClick={() => openSettings("connect")}>
+                                Connect an agent
+                              </button>
+                            </>
+                          )}
+                        </>
                       )}
                     </div>
                   )}
@@ -347,6 +426,11 @@ export default function App() {
           </>
         )}
       </div>
+      {toast && (
+        <div className="st-toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

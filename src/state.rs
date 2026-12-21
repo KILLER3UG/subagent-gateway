@@ -8,12 +8,15 @@ use tokio::sync::Semaphore;
 use crate::agent::tools::FileClaims;
 use crate::config::Settings;
 use crate::events::EventBus;
+use crate::prefs::{Prefs, Tunables};
 use crate::providers::ProviderRegistry;
 use crate::store::JobStore;
 
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<Settings>,
+    /// Settings the dashboard can change at runtime (see `prefs`).
+    pub prefs: Arc<Prefs>,
     pub registry: Arc<ProviderRegistry>,
     pub store: Arc<JobStore>,
     pub bus: EventBus,
@@ -34,9 +37,11 @@ impl AppState {
                 "marked {recovered} orphaned running/queued job(s) as failed on startup"
             );
         }
-        let semaphore = Arc::new(Semaphore::new(settings.max_parallel.max(1)));
+        let prefs = Prefs::load(settings.data_dir.join("settings.json"), &settings)?;
+        let semaphore = Arc::new(Semaphore::new(prefs.get().max_parallel.max(1)));
         Ok(Self {
             settings: Arc::new(settings),
+            prefs: Arc::new(prefs),
             registry: Arc::new(registry),
             store: Arc::new(store),
             bus: EventBus::new(),
@@ -44,5 +49,10 @@ impl AppState {
             running: Arc::new(Mutex::new(HashMap::new())),
             claims: FileClaims::default(),
         })
+    }
+
+    /// The runtime settings a job starts with.
+    pub fn tunables(&self) -> Tunables {
+        self.prefs.get()
     }
 }

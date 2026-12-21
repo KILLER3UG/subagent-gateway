@@ -1,4 +1,13 @@
-import type { Job, JobDetail, JobReview, Provider, ReviewSummary } from "./types";
+import type {
+  GatewaySettings,
+  Job,
+  JobDetail,
+  JobReview,
+  ProbeResult,
+  Provider,
+  ProviderInput,
+  ReviewSummary,
+} from "./types";
 
 const TOKEN_KEY = "subagent_token";
 
@@ -62,7 +71,27 @@ async function get<T>(path: string): Promise<T> {
   return (await response.json()) as T;
 }
 
+async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const response = await fetch(path, {
+    method,
+    headers: body === undefined ? headers() : { ...headers(), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) throw await failure(response);
+  return (await response.json()) as T;
+}
+
 export const api = {
+  settings: () => get<GatewaySettings>("/settings"),
+  /** `null` resets a setting to its default. */
+  updateSettings: (patch: Record<string, boolean | number | null>) =>
+    send<GatewaySettings>("PATCH", "/settings", patch),
+  addProvider: (input: ProviderInput & { name: string }) => send<Provider>("POST", "/providers", input),
+  updateProvider: (name: string, input: ProviderInput) =>
+    send<Provider>("PATCH", `/providers/${encodeURIComponent(name)}`, input),
+  deleteProvider: (name: string) => send<unknown>("DELETE", `/providers/${encodeURIComponent(name)}`),
+  /** Try a provider without saving it. `name` reuses a saved provider's key. */
+  probe: (input: ProviderInput) => send<ProbeResult>("POST", "/providers/probe", input),
   jobs: () => get<Job[]>("/jobs"),
   job: (id: string) => get<JobDetail>(`/jobs/${encodeURIComponent(id)}`),
   providers: () => get<Provider[]>("/providers"),

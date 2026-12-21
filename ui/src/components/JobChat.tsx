@@ -47,7 +47,7 @@ function formatArgs(value: unknown): string {
 /** Fold assistant tool calls and their tool results into collapsible groups. */
 function groupTools(messages: Array<Record<string, unknown>>): Entry[] {
   const entries: Entry[] = [];
-  const byCallId = new Map<string, ToolRow>();
+  const pendingByCallId = new Map<string, ToolRow[]>();
 
   messages.forEach((message, index) => {
     const role = String(message.role);
@@ -60,13 +60,15 @@ function groupTools(messages: Array<Record<string, unknown>>): Entry[] {
       if (calls.length) {
         const group: ToolGroup = { key: `g${index}`, rows: [] };
         calls.forEach((call, callIndex) => {
-          const id = String(call.id ?? `call_${index}_${callIndex}`);
+          const callId = String(call.id ?? `call_${index}_${callIndex}`);
           const row: ToolRow = {
-            id,
+            id: `${callId}_${index}_${callIndex}`,
             name: String(call.name ?? "tool"),
             args: formatArgs(call.arguments),
           };
-          byCallId.set(id, row);
+          const queue = pendingByCallId.get(callId) ?? [];
+          queue.push(row);
+          pendingByCallId.set(callId, queue);
           group.rows.push(row);
         });
         entries.push({ kind: "tools", group });
@@ -74,9 +76,10 @@ function groupTools(messages: Array<Record<string, unknown>>): Entry[] {
       return;
     }
     if (role === "tool") {
-      const id = String(message.tool_call_id ?? "");
+      const callId = String(message.tool_call_id ?? "");
       const output = typeof message.content === "string" ? message.content : JSON.stringify(message);
-      const row = byCallId.get(id);
+      const queue = pendingByCallId.get(callId);
+      const row = queue?.shift();
       if (row) {
         row.output = output;
       } else {
@@ -84,7 +87,7 @@ function groupTools(messages: Array<Record<string, unknown>>): Entry[] {
           kind: "tools",
           group: {
             key: `t${index}`,
-            rows: [{ id: id || `t${index}`, name: String(message.name ?? "tool"), args: "", output }],
+            rows: [{ id: `${callId || "t"}_${index}`, name: String(message.name ?? "tool"), args: "", output }],
           },
         });
       }
@@ -154,6 +157,7 @@ function ToolGroupView({ group }: { group: ToolGroup }) {
 export default function JobChat({ detail, onBack, onCancel, onContinue }: Props) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const running = detail.status === "running" || detail.status === "queued";
 
@@ -165,9 +169,12 @@ export default function JobChat({ detail, onBack, onCancel, onContinue }: Props)
     const text = draft.trim();
     if (!text || sending || running) return;
     setSending(true);
+    setSendError(null);
     try {
       await onContinue(detail.id, text);
       setDraft("");
+    } catch (error) {
+      setSendError(error instanceof Error ? error.message : String(error));
     } finally {
       setSending(false);
     }
@@ -253,6 +260,11 @@ export default function JobChat({ detail, onBack, onCancel, onContinue }: Props)
       <footer className="composer">
         <div className="composer-pad">
           <div className="chat-inner">
+            {sendError && (
+              <p className="composer-error" role="alert">
+                {sendError}
+              </p>
+            )}
             <div className="composer-box">
               <input
                 value={draft}

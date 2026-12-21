@@ -31,13 +31,26 @@ struct JobParams {
 }
 
 pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> AppResult<String> {
+    if request.task.trim().is_empty() {
+        return Err(AppError::BadRequest("task cannot be empty".into()));
+    }
+    if request.max_turns == Some(0) {
+        return Err(AppError::BadRequest("max_turns must be at least 1".into()));
+    }
+    if let Some(seconds) = request.timeout_s {
+        if !seconds.is_finite() || !(1.0..=86_400.0).contains(&seconds) {
+            return Err(AppError::BadRequest(
+                "timeout_s must be a finite number between 1 and 86400".into(),
+            ));
+        }
+    }
     let (provider, model) = state
         .registry
         .resolve(request.provider.as_deref(), request.model.as_deref())?;
     let job_id = Uuid::new_v4().simple().to_string();
     let workspace = prepare_workspace(state, request.workspace.as_deref(), &job_id)?;
     let max_turns = request.max_turns.unwrap_or(state.settings.default_max_turns);
-    let timeout_s = request.timeout_s.filter(|seconds| *seconds > 0.0);
+    let timeout_s = request.timeout_s.filter(|seconds| seconds.is_finite() && *seconds > 0.0);
 
     state.store.create_job(
         &job_id,
@@ -91,23 +104,36 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
 }
 
 pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppResult<()> {
+    if message.trim().is_empty() {
+        return Err(AppError::BadRequest("message cannot be empty".into()));
+    }
     let job = state
         .store
         .get_job(job_id)?
         .ok_or_else(|| AppError::NotFound(format!("unknown job: {job_id}")))?;
-    if job.status == "running" || job.status == "queued" {
-        return Err(AppError::BadRequest("job is still running".into()));
-    }
     let (provider, model) = state
         .registry
         .resolve(Some(&job.provider), Some(&job.model))?;
-    state.store.add_message(
+    // Atomically transition from terminal -> running so two concurrent
+    // continue calls can never spawn duplicate runs for the same job.
+    if !state.store.try_mark_running(job_id)? {
+        return Err(AppError::BadRequest("job is still running".into()));
+    }
+    if let Err(error) = state.store.add_message(
         job_id,
         &Message::User {
             content: message.to_string(),
         },
-    )?;
-    state.store.mark_running(job_id)?;
+    ) {
+        let _ = state.store.finish(
+            job_id,
+            "failed",
+            None,
+            Some(&format!("failed to record continuation message: {error}")),
+            None,
+        );
+        return Err(error);
+    }
 
     let tools: Option<Vec<String>> = job
         .tools
@@ -121,10 +147,13 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
     state
         .running
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(job_id.to_string(), cancel.clone());
-    let workspace = PathBuf::from(&job.workspace);
-    warn_about_shared_workspace(state, job_id, &workspace)?;
+    // Re-canonicalize so data_dir comparisons match verbatim paths on Windows.
+    let workspace = PathBuf::from(&job.workspace)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&job.workspace));
+    let _ = warn_about_shared_workspace(state, job_id, &workspace);
 
     let params = JobParams {
         job_id: job_id.to_string(),
@@ -230,6 +259,22 @@ fn prepare_workspace(state: &AppState, requested: Option<&str>, job_id: &str) ->
     }
 }
 
+fn remove_running_if_same(state: &AppState, job_id: &str, cancel: &Arc<AtomicBool>) {
+    let mut running = state.running.lock().unwrap_or_else(|e| e.into_inner());
+    if running.get(job_id).is_some_and(|current| Arc::ptr_eq(current, cancel)) {
+        running.remove(job_id);
+    }
+}
+
+async fn wait_cancelled_flag(cancel: &AtomicBool) {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 async fn run_job(state: AppState, params: JobParams) {
     let JobParams {
         job_id,
@@ -244,11 +289,36 @@ async fn run_job(state: AppState, params: JobParams) {
         cancel,
     } = params;
 
-    // Jobs beyond the parallelism cap stay queued here.
-    let permit = match state.semaphore.clone().acquire_owned().await {
-        Ok(permit) => permit,
-        Err(_) => return,
+    // Jobs beyond the parallelism cap stay queued here, waking immediately if cancelled.
+    let permit = tokio::select! {
+        res = state.semaphore.clone().acquire_owned() => match res {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                remove_running_if_same(&state, &job_id, &cancel);
+                return;
+            }
+        },
+        _ = wait_cancelled_flag(&cancel) => None,
     };
+
+    let Some(permit) = permit else {
+        remove_running_if_same(&state, &job_id, &cancel);
+        let _ = state
+            .store
+            .finish(&job_id, "cancelled", None, Some("cancelled"), None);
+        emit(&state, &job_id, "job", json!({ "status": "cancelled" }));
+        return;
+    };
+
+    if cancel.load(Ordering::Relaxed) {
+        remove_running_if_same(&state, &job_id, &cancel);
+        let _ = state
+            .store
+            .finish(&job_id, "cancelled", None, Some("cancelled"), None);
+        emit(&state, &job_id, "job", json!({ "status": "cancelled" }));
+        drop(permit);
+        return;
+    }
 
     if let Some(text) = first_user_message {
         let _ = state.store.add_message(
@@ -281,16 +351,17 @@ async fn run_job(state: AppState, params: JobParams) {
         max_turns,
         timeout_s,
         &writes,
-        &cancel,
+        cancel.clone(),
     )
     .await;
+    let was_cancelled = cancel.load(Ordering::Relaxed);
     writes.release();
 
     // Open the review before the job turns terminal: whoever sees it finished
     // must also see that it still needs review.
     let after = snapshot_async(workspace.clone(), data_dir).await;
     let ended = match &outcome {
-        Ok(_) if cancel.load(Ordering::Relaxed) => "cancelled",
+        Ok(_) if was_cancelled => "cancelled",
         Ok(run) if run.error.is_none() => "done",
         _ => "failed",
     };
@@ -305,22 +376,27 @@ async fn run_job(state: AppState, params: JobParams) {
         tracing::error!("could not record the review for job {job_id}: {error}");
     }
 
+    // Remove this run's cancel entry BEFORE marking terminal in SQLite so a
+    // fast continuation never has its own cancel entry deleted by run #1.
+    remove_running_if_same(&state, &job_id, &cancel);
+
+    // Commit terminal status to SQLite BEFORE emitting SSE so reacting clients
+    // always observe the committed state immediately.
     match outcome {
-        Ok(run) if cancel.load(Ordering::Relaxed) => {
-            emit(&state, &job_id, "job", json!({ "status": "cancelled" }));
+        Ok(run) if was_cancelled => {
             let _ = state
                 .store
                 .finish(&job_id, "cancelled", Some(&run.output), Some("cancelled"), None);
+            emit(&state, &job_id, "job", json!({ "status": "cancelled" }));
         }
         Ok(run) if run.error.is_none() => {
-            emit(&state, &job_id, "job", json!({ "status": "done", "usage": run.usage }));
             let _ = state
                 .store
                 .finish(&job_id, "done", Some(&run.output), None, run.usage.as_ref());
+            emit(&state, &job_id, "job", json!({ "status": "done", "usage": run.usage }));
         }
         Ok(run) => {
             let error = run.error.unwrap_or_default();
-            emit(&state, &job_id, "job", json!({ "status": "failed", "error": error }));
             let _ = state.store.finish(
                 &job_id,
                 "failed",
@@ -328,21 +404,22 @@ async fn run_job(state: AppState, params: JobParams) {
                 Some(&error),
                 run.usage.as_ref(),
             );
+            emit(&state, &job_id, "job", json!({ "status": "failed", "error": error }));
         }
         Err(error) => {
+            let message = error.to_string();
+            let _ = state
+                .store
+                .finish(&job_id, "failed", None, Some(&message), None);
             emit(
                 &state,
                 &job_id,
                 "job",
-                json!({ "status": "failed", "error": error.to_string() }),
+                json!({ "status": "failed", "error": message }),
             );
-            let _ = state
-                .store
-                .finish(&job_id, "failed", None, Some(&error.to_string()), None);
         }
     }
 
-    state.running.lock().unwrap().remove(&job_id);
     drop(permit);
 }
 
@@ -392,7 +469,11 @@ pub fn review_job(
         .store
         .get_job(job_id)?
         .ok_or_else(|| AppError::NotFound(format!("unknown job: {job_id}")))?;
-    if state.store.review_key(job_id)?.as_deref() != Some(key) {
+    let expected = state.store.review_key(job_id)?;
+    let matches = expected
+        .as_deref()
+        .is_some_and(|exp| crate::api::constant_time_eq(exp.as_bytes(), key.as_bytes()));
+    if !matches {
         return Err(AppError::Forbidden(
             "wrong or missing review key: only whoever started this job can accept or reject it"
                 .into(),
@@ -428,7 +509,7 @@ async fn execute_job(
     max_turns: u32,
     timeout_s: Option<f64>,
     writes: &WriteLog,
-    cancel: &AtomicBool,
+    cancel: Arc<AtomicBool>,
 ) -> AppResult<RunResult> {
     // Resolve the wire protocol lazily and cache it on the provider.
     let mut provider = provider.clone();
@@ -458,7 +539,10 @@ async fn execute_job(
     let available = build_tools(&ToolContext {
         workspace: workspace.to_path_buf(),
         allow_shell: state.settings.allow_shell,
+        allow_private_fetch: state.settings.allow_private_fetch,
         shell_timeout_s: state.settings.shell_timeout_s,
+        secret_env_vars: state.registry.secret_env_vars(),
+        cancel: Some(cancel.clone()),
         writes: writes.clone(),
     });
     let tools = select_tools(requested_tools, available).map_err(AppError::BadRequest)?;
@@ -485,7 +569,7 @@ async fn execute_job(
     // External programs get a plain path: not all of them accept the `\\?\` form.
     let cwd = PathBuf::from(strip_verbatim(&workspace.to_string_lossy()));
     Ok(run_subagent(
-        &provider, model, messages, &tools, &cwd, max_turns, &retry, cancel, emit_cb, persist,
+        &provider, model, messages, &tools, &cwd, max_turns, &retry, &cancel, emit_cb, persist,
     )
     .await)
 }

@@ -51,13 +51,15 @@ pub async fn job_events(
         .store
         .get_job(&id)?
         .ok_or_else(|| AppError::NotFound(format!("unknown job: {id}")))?;
+    // Subscribe BEFORE reading past events so nothing emitted during the
+    // replay query can be dropped between replay and live streaming.
+    let receiver = state.bus.subscribe();
     let past = state.store.events(&id, query.after)?;
     let seen = past
         .iter()
         .map(|event| event.seq)
         .max()
         .unwrap_or(query.after);
-    let receiver = state.bus.subscribe();
 
     let replay_job = id.clone();
     let replay = stream::iter(

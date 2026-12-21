@@ -85,11 +85,11 @@ export default function JobCard({ job, now, onOpen }: Props) {
       </header>
 
       <div className="chat-mini">
-        <div className="mini-user">{job.task}</div>
+        {job.task.trim() && <div className="mini-user">{job.task}</div>}
 
         <div className="mini-assistant">
-          {steps.map((step) => (
-            <div className="step" key={step.id}>
+          {steps.map((step, idx) => (
+            <div className="step" key={`${step.id}-${idx}`}>
               {step.status === "done" ? (
                 <span className="step-check">✓</span>
               ) : (

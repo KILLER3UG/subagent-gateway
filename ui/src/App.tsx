@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, ApiError, clearToken, setToken } from "./api";
 import type { GatewayEvent, Job, JobDetail, JobEvent, JobStatus, Provider, ReviewSummary } from "./types";
 import JobCard from "./components/JobCard";
 import JobChat from "./components/JobChat";
@@ -40,6 +40,12 @@ export default function App() {
   const [reviews, setReviews] = useState<ReviewSummary[]>([]);
   // Bumped on every job or review event, so an open report reloads.
   const [reviewVersion, setReviewVersion] = useState(0);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [tokenInput, setTokenInput] = useState("");
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [authVersion, setAuthVersion] = useState(0);
+  const selectedRef = useRef<string | null>(null);
+  selectedRef.current = selected;
 
   useEffect(() => {
     const hash = view === "reviews" ? "#reviews" : "";
@@ -77,11 +83,16 @@ export default function App() {
   const refresh = useCallback(async () => {
     try {
       const [rows, providerRows] = await Promise.all([api.jobs(), api.providers()]);
+      setAuthRequired(false);
+      setTokenError(null);
       setProviders(providerRows);
       setJobs((previous) => rows.reduce((map, job) => merge(map, job, []), previous));
       void refreshReviews();
-    } catch {
+    } catch (error) {
       setConnected(false);
+      if (error instanceof ApiError && error.status === 401) {
+        setAuthRequired(true);
+      }
     }
   }, [refreshReviews]);
 
@@ -89,14 +100,23 @@ export default function App() {
     void refresh();
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, authVersion]);
 
   useEffect(() => {
+    if (authRequired) return;
     const source = new EventSource(api.eventUrl());
-    source.onopen = () => setConnected(true);
+    source.onopen = () => {
+      setConnected(true);
+      void refresh();
+    };
     source.onerror = () => setConnected(false);
     source.onmessage = (message) => {
-      const event: GatewayEvent = JSON.parse(message.data);
+      let event: GatewayEvent;
+      try {
+        event = JSON.parse(message.data) as GatewayEvent;
+      } catch {
+        return;
+      }
       setJobs((previous) => {
         const existing = previous.get(event.job_id);
         if (!existing) return previous;
@@ -120,10 +140,12 @@ export default function App() {
         next.set(event.job_id, updated);
         return next;
       });
-      // A job-level event (running/done/failed) - or the first turn of a run -
-      // is the moment to sync with the server: it may be a job this tab has
-      // never seen.
-      if (event.type === "job" || event.type === "turn") {
+      // Sync on lifecycle events, or whenever the currently open transcript receives activity.
+      if (
+        event.type === "job" ||
+        event.type === "turn" ||
+        event.job_id === selectedRef.current
+      ) {
         void refreshOne(event.job_id);
       }
       // A run ending opens a review; a verdict closes one.
@@ -135,7 +157,7 @@ export default function App() {
       }
     };
     return () => source.close();
-  }, [refreshOne, refreshReviews]);
+  }, [authRequired, authVersion, refresh, refreshOne, refreshReviews]);
 
   useEffect(() => {
     if (!selected) return;
@@ -230,7 +252,43 @@ export default function App() {
           onToggleSidebar={() => setSidebarOpen((open) => !open)}
         />
 
-        {selected && detail && detail.id === selected ? (
+        {authRequired ? (
+          <main className="content">
+            <form
+              className="auth-gate"
+              onSubmit={async (event) => {
+                event.preventDefault();
+                setToken(tokenInput);
+                setTokenError(null);
+                try {
+                  await api.providers();
+                  setAuthRequired(false);
+                  setTokenInput("");
+                  setAuthVersion((v) => v + 1);
+                } catch (err) {
+                  clearToken();
+                  setTokenError(err instanceof Error ? err.message : "Invalid gateway token");
+                }
+              }}
+            >
+              <h2>Gateway token required</h2>
+              <p>This gateway has <code>GATEWAY_TOKEN</code> enabled. Enter it to connect the dashboard.</p>
+              <div className="auth-row">
+                <input
+                  type="password"
+                  autoComplete="off"
+                  placeholder="Enter GATEWAY_TOKEN"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                />
+                <button type="submit" className="rv-btn rv-btn-accept" disabled={!tokenInput.trim()}>
+                  Unlock
+                </button>
+              </div>
+              {tokenError && <p className="rv-dock-error">{tokenError}</p>}
+            </form>
+          </main>
+        ) : selected && detail && detail.id === selected ? (
           <JobChat
             detail={detail}
             onBack={closeChat}
@@ -269,7 +327,7 @@ export default function App() {
                           : "Try a different filter."}
                       </p>
                       {all.length === 0 && (
-                        <code>subagent run --workspace C:/Dev/repo "..."</code>
+                        <code>subagent run --workspace ./my-repo "..."</code>
                       )}
                     </div>
                   )}
@@ -278,7 +336,7 @@ export default function App() {
             </main>
 
             <footer className="status-strip">
-              <span className="mono">127.0.0.1:8077</span>
+              <span className="mono">{window.location.host}</span>
               <span>·</span>
               <span>
                 {providers.length} provider{providers.length === 1 ? "" : "s"}

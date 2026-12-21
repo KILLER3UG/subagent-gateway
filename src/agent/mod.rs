@@ -39,6 +39,16 @@ impl RetryPolicy {
     }
 }
 
+/// Sleep until `cancel` flips true.
+async fn wait_cancel(cancel: &AtomicBool) {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Sleep for `delay`, waking early on cancel. Returns false when cancelled.
 async fn pause(delay: Duration, cancel: &AtomicBool) -> bool {
     let step = Duration::from_millis(100);
@@ -105,7 +115,19 @@ where
 
         let mut attempt = 0;
         let reply = loop {
-            let error = match adapter.complete(provider, model, &messages, &specs, workspace).await {
+            let outcome = tokio::select! {
+                res = adapter.complete(provider, model, &messages, &specs, workspace) => Some(res),
+                _ = wait_cancel(cancel) => None,
+            };
+            let Some(outcome) = outcome else {
+                return RunResult {
+                    output: last_text,
+                    error: Some("cancelled".into()),
+                    usage,
+                    turns: turn,
+                };
+            };
+            let error = match outcome {
                 Ok(reply) => break reply,
                 Err(error) => error,
             };
@@ -171,8 +193,20 @@ where
         messages.push(assistant.clone());
         persist(&assistant);
 
-        for call in reply.tool_calls {
+        let total_calls = reply.tool_calls.len();
+        for (idx, call) in reply.tool_calls.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
+                // Close out any remaining tool calls so the persisted transcript
+                // stays valid if the session is continued later.
+                for remaining in &reply.tool_calls[idx..total_calls] {
+                    let message = Message::Tool {
+                        tool_call_id: remaining.id.clone(),
+                        name: remaining.name.clone(),
+                        content: "error: cancelled".to_string(),
+                    };
+                    messages.push(message.clone());
+                    persist(&message);
+                }
                 return RunResult {
                     output: last_text,
                     error: Some("cancelled".into()),
@@ -194,8 +228,8 @@ where
                 }),
             );
             let message = Message::Tool {
-                tool_call_id: call.id,
-                name: call.name,
+                tool_call_id: call.id.clone(),
+                name: call.name.clone(),
                 content: result,
             };
             messages.push(message.clone());

@@ -67,8 +67,9 @@ pub async fn list(
     let status = params.get("status").map(String::as_str);
     let limit = params
         .get("limit")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(100);
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(100)
+        .clamp(1, 500);
     Ok(Json(state.store.list_jobs(status, limit)?))
 }
 
@@ -154,7 +155,8 @@ pub async fn get_review(
 }
 
 /// Jobs with a review, newest first, each with a summary of its latest round:
-/// the dashboard's review queue.
+/// the dashboard's review queue. Carries over still-open concerns from earlier
+/// unaccepted rounds so queue chips stay consistent with the full report.
 pub async fn list_reviews(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
@@ -162,21 +164,39 @@ pub async fn list_reviews(
     let wanted = params.get("state").map(String::as_str);
     let limit = params
         .get("limit")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(200);
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(200)
+        .clamp(1, 500);
     let mut out = Vec::new();
-    for job in state.store.list_jobs(None, limit)? {
+    // Scan enough jobs to satisfy the requested limit even when filtering by state.
+    let scan_limit = if wanted.is_some() { 1000 } else { limit };
+    for job in state.store.list_jobs(None, scan_limit)? {
+        if out.len() as i64 >= limit {
+            break;
+        }
         let Some(review) = job.review.as_deref() else { continue };
         if wanted.is_some_and(|wanted| wanted != review) {
             continue;
         }
         let rounds = state.store.reviews(&job.id)?;
-        let latest = rounds_json(&rounds).pop().unwrap_or(Value::Null);
+        let enriched = rounds_json(&rounds);
+        let latest = enriched.last().cloned().unwrap_or(Value::Null);
         let report = &latest["report"];
         let count = |key: &str| report[key].as_array().map_or(0, Vec::len);
         let failing = report["commands"]
             .as_array()
             .map_or(0, |commands| commands.iter().filter(|c| c["exit_code"] != 0).count());
+        // Include still-open concerns from earlier rounds since the last accepted one.
+        let open_start = enriched
+            .iter()
+            .rposition(|r| r["state"] == "accepted")
+            .map_or(0, |idx| idx + 1);
+        let mut all_concerns: Vec<Value> = Vec::new();
+        for round in &enriched[open_start..] {
+            if let Some(items) = round["concerns"].as_array() {
+                all_concerns.extend(items.iter().cloned());
+            }
+        }
         out.push(json!({
             "job": job,
             "round": latest["round"],
@@ -186,7 +206,7 @@ pub async fn list_reviews(
             "outside_changes": count("outside_changes"),
             "commands": count("commands"),
             "failing_commands": failing,
-            "concerns": latest["concerns"],
+            "concerns": all_concerns,
         }));
     }
     Ok(Json(out))

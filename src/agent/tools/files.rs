@@ -9,6 +9,7 @@ use walkdir::WalkDir;
 use crate::agent::tools::{Tool, ToolSpec, WriteLog};
 
 const MAX_OUTPUT: usize = 20_000;
+const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Sandbox {
@@ -107,6 +108,13 @@ impl Tool for ReadFile {
         if !target.is_file() {
             return Err(format!("not a file: {path}"));
         }
+        let meta = std::fs::metadata(&target).map_err(|error| format!("{path}: {error}"))?;
+        if meta.len() > MAX_READ_BYTES {
+            return Err(format!(
+                "{path} is too large to read ({} bytes; max {MAX_READ_BYTES} bytes)",
+                meta.len()
+            ));
+        }
         let text = std::fs::read_to_string(&target).map_err(|error| format!("{path}: {error}"))?;
         let lines: Vec<&str> = text.lines().collect();
         let mut body = lines
@@ -129,8 +137,30 @@ pub struct WriteFile {
     pub writes: WriteLog,
 }
 
-/// Write `content` to `path` inside the workspace: claim the file for this
-/// job, create parent folders, re-check for symlink escapes, record the write.
+/// Verify that the nearest existing ancestor of `path` stays inside `root`
+/// (prevents `create_dir_all` from walking through a symlinked parent dir).
+fn check_existing_ancestor(root: &Path, path: &Path, shown: &str) -> Result<(), String> {
+    let mut cursor = path;
+    loop {
+        if cursor.exists() || std::fs::symlink_metadata(cursor).is_ok() {
+            let resolved = cursor
+                .canonicalize()
+                .map_err(|error| format!("{shown}: {error}"))?;
+            if resolved != root && !resolved.starts_with(root) {
+                return Err(format!("path escapes the workspace: {shown}"));
+            }
+            return Ok(());
+        }
+        match cursor.parent() {
+            Some(parent) => cursor = parent,
+            None => return Err(format!("path escapes the workspace: {shown}")),
+        }
+    }
+}
+
+/// Write `content` to `path` inside the workspace: verify no symlink escapes
+/// (before creating directories and before writing), claim the file for this
+/// job, and record the write.
 fn write_checked(
     sandbox: &Sandbox,
     writes: &WriteLog,
@@ -138,19 +168,33 @@ fn write_checked(
     target: &Path,
     content: &str,
 ) -> Result<(), String> {
-    let parent = target.parent().ok_or("invalid path")?;
-    writes.claim(target, path)?;
-    std::fs::create_dir_all(parent).map_err(|error| format!("{path}: {error}"))?;
-    // Re-check after resolving symlinks: the parent now exists.
     let root = sandbox.root()?;
+    let parent = target.parent().ok_or("invalid path")?;
+    // Reject symlinked parents BEFORE creating directories.
+    check_existing_ancestor(&root, parent, path)?;
+    // Reject overwriting an existing symlink (even a dangling one).
+    if let Ok(meta) = std::fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symbolic link: {path}"));
+        }
+    }
+    std::fs::create_dir_all(parent).map_err(|error| format!("{path}: {error}"))?;
     let resolved_parent = parent
         .canonicalize()
         .map_err(|error| format!("{path}: {error}"))?;
     if resolved_parent != root && !resolved_parent.starts_with(&root) {
         return Err(format!("path escapes the workspace: {path}"));
     }
-    std::fs::write(target, content).map_err(|error| format!("{path}: {error}"))?;
-    writes.record(&root, target);
+    let file_name = target.file_name().ok_or("invalid path")?;
+    let safe_target = resolved_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&safe_target) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symbolic link: {path}"));
+        }
+    }
+    writes.claim(&safe_target, path)?;
+    std::fs::write(&safe_target, content).map_err(|error| format!("{path}: {error}"))?;
+    writes.record(&root, &safe_target);
     Ok(())
 }
 
@@ -309,6 +353,13 @@ impl Tool for EditFile {
         let target = self.sandbox.target(path, true)?;
         if !target.is_file() {
             return Err(format!("not a file: {path} (use write_file to create one)"));
+        }
+        let meta = std::fs::metadata(&target).map_err(|error| format!("{path}: {error}"))?;
+        if meta.len() > MAX_READ_BYTES {
+            return Err(format!(
+                "{path} is too large to edit ({} bytes; max {MAX_READ_BYTES} bytes)",
+                meta.len()
+            ));
         }
         let mut text = std::fs::read_to_string(&target).map_err(|error| format!("{path}: {error}"))?;
         let mut replaced = 0;

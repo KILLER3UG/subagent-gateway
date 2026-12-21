@@ -66,9 +66,27 @@ pub fn adapter_for(protocol: &str) -> Box<dyn ProtocolAdapter> {
     }
 }
 
+/// Shared HTTP client for provider API calls. Redirects are disabled so
+/// custom auth headers (`x-api-key`, `x-goog-api-key`) cannot leak cross-host.
 pub fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(reqwest::Client::new)
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build provider http client")
+    })
+}
+
+/// Convert a potentially untrusted timeout in seconds into a safe `Duration`,
+/// rejecting NaN/Infinity and clamping to [1s, 86400s].
+pub fn safe_timeout(seconds: f64) -> Duration {
+    let clamped = if seconds.is_finite() {
+        seconds.clamp(1.0, 86_400.0)
+    } else {
+        crate::providers::DEFAULT_TIMEOUT_S
+    };
+    Duration::from_secs_f64(clamped)
 }
 
 /// Resolve `$ENV_VAR` / `${ENV_VAR}` references so secrets can stay out of
@@ -142,7 +160,8 @@ pub fn api_key(provider: &Provider) -> Result<Option<String>, ProviderError> {
     }
     match provider.api_key.as_deref().filter(|key| !key.is_empty()) {
         None => Ok(None),
-        Some(raw) => expand_env(raw).map(Some).map_err(|name| missing(&name)),
+        Some(raw) if raw.starts_with('$') => expand_env(raw).map(Some).map_err(|name| missing(&name)),
+        Some(raw) => Ok(Some(raw.to_string())),
     }
 }
 
@@ -212,7 +231,7 @@ pub async fn post_json(
 ) -> Result<Value, ProviderError> {
     let mut request = client()
         .post(url)
-        .timeout(Duration::from_secs_f64(timeout_s.max(1.0)))
+        .timeout(safe_timeout(timeout_s))
         .json(body);
     for (name, value) in headers {
         request = request.header(*name, value);
@@ -227,6 +246,7 @@ pub async fn post_json(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite())
         .map(|seconds| Duration::from_secs_f64(seconds.clamp(0.0, 300.0)));
     let text = response
         .text()

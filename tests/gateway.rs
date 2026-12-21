@@ -642,7 +642,10 @@ async fn file_tools_reject_paths_outside_the_workspace() {
     let tools = build_tools(&ToolContext {
         workspace: workspace.clone(),
         allow_shell: false,
+        allow_private_fetch: false,
         shell_timeout_s: 5,
+        secret_env_vars: Vec::new(),
+        cancel: None,
         writes: WriteLog::default(),
     });
     let result = execute(&tools, "read_file", json!({ "path": "../secret.txt" })).await;
@@ -659,7 +662,10 @@ async fn shell_is_absent_unless_enabled() {
     let ctx = ToolContext {
         workspace: dir.path().to_path_buf(),
         allow_shell: false,
+        allow_private_fetch: false,
         shell_timeout_s: 5,
+        secret_env_vars: Vec::new(),
+        cancel: None,
         writes: WriteLog::default(),
     };
     let tools = build_tools(&ctx);
@@ -669,7 +675,10 @@ async fn shell_is_absent_unless_enabled() {
     let ctx = ToolContext {
         workspace: dir.path().to_path_buf(),
         allow_shell: true,
+        allow_private_fetch: false,
         shell_timeout_s: 5,
+        secret_env_vars: Vec::new(),
+        cancel: None,
         writes: WriteLog::default(),
     };
     let tools = build_tools(&ctx);
@@ -721,7 +730,10 @@ async fn run_command_runs_inside_the_workspace() {
     let tools = build_tools(&ToolContext {
         workspace: dir.path().canonicalize().unwrap(),
         allow_shell: true,
+        allow_private_fetch: false,
         shell_timeout_s: 10,
+        secret_env_vars: Vec::new(),
+        cancel: None,
         writes: WriteLog::default(),
     });
     let result = execute(&tools, "run_command", json!({ "command": "echo hi> made-here.txt" })).await;
@@ -1099,7 +1111,10 @@ async fn edit(dir: &TempDir, arguments: Value) -> String {
     let tools = build_tools(&ToolContext {
         workspace: dir.path().canonicalize().unwrap(),
         allow_shell: false,
+        allow_private_fetch: false,
         shell_timeout_s: 5,
+        secret_env_vars: Vec::new(),
+        cancel: None,
         writes: WriteLog::default(),
     });
     execute(&tools, "edit_file", arguments).await
@@ -1298,7 +1313,7 @@ fn the_old_default_timeout_in_a_providers_file_no_longer_applies() {
         r#"{"providers":[{"name":"a","base_url":"x","timeout_s":120.0},{"name":"b","base_url":"x","timeout_s":45.0}]}"#,
     )
     .unwrap();
-    let registry = subagent_gateway::providers::ProviderRegistry::load(path);
+    let registry = subagent_gateway::providers::ProviderRegistry::load(path).unwrap();
     assert_eq!(registry.get("a").unwrap().timeout_s, None);
     assert_eq!(registry.get("b").unwrap().timeout_s, Some(45.0));
     assert_eq!(Settings::from_env().default_max_turns >= 50, std::env::var("SUBAGENT_MAX_TURNS").is_err());
@@ -1428,4 +1443,466 @@ async fn two_jobs_cannot_edit_one_file_at_once() {
     let again = run_task(&state, in_repo("taker")).await;
     assert!(again.output.unwrap().contains("wrote 1 bytes"));
     assert_eq!(std::fs::read_to_string(&shared).unwrap(), "B");
+}
+
+// ---------------------------------------------------------------------------
+// Security, reliability, and full CLI/MCP control regression tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn web_fetch_blocks_loopback_and_private_urls() {
+    let dir = TempDir::new().unwrap();
+    let tools = build_tools(&ToolContext {
+        workspace: dir.path().to_path_buf(),
+        allow_shell: false,
+        allow_private_fetch: false,
+        shell_timeout_s: 5,
+        secret_env_vars: Vec::new(),
+        cancel: None,
+        writes: WriteLog::default(),
+    });
+    for blocked in [
+        "http://127.0.0.1:8077/jobs",
+        "http://localhost:8077/providers",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///etc/passwd",
+    ] {
+        let out = execute(&tools, "web_fetch", json!({ "url": blocked })).await;
+        assert!(out.starts_with("error:"), "expected block for {blocked}, got: {out}");
+    }
+}
+
+#[tokio::test]
+async fn shell_strips_gateway_and_provider_secret_env_vars() {
+    let dir = TempDir::new().unwrap();
+    let secret_var = "SUBAGENT_TEST_STRIPPED_SECRET_991";
+    std::env::set_var(secret_var, "super-secret-value");
+    let tools = build_tools(&ToolContext {
+        workspace: dir.path().canonicalize().unwrap(),
+        allow_shell: true,
+        allow_private_fetch: false,
+        shell_timeout_s: 10,
+        secret_env_vars: vec![secret_var.to_string()],
+        cancel: None,
+        writes: WriteLog::default(),
+    });
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    let cmd = format!(r#"{python} -c "import os; print('VAL=' + str(os.environ.get('{secret_var}')))""#);
+    let out = execute(&tools, "run_command", json!({ "command": cmd })).await;
+    std::env::remove_var(secret_var);
+    assert!(out.contains("VAL=None"), "secret leaked to shell: {out}");
+}
+
+#[test]
+fn startup_recovers_orphaned_running_and_queued_jobs() {
+    let dir = TempDir::new().unwrap();
+    let mut settings = Settings::from_env();
+    settings.data_dir = dir.path().to_path_buf();
+    let state1 = AppState::new(settings.clone()).unwrap();
+    state1
+        .store
+        .create_job("j1", None, "test", "p", "m", ".", None, "task", None, 4, None)
+        .unwrap();
+    state1.store.mark_running("j1").unwrap();
+    state1
+        .store
+        .create_job("j2", None, "test", "p", "m", ".", None, "task2", None, 4, None)
+        .unwrap();
+    drop(state1);
+
+    let state2 = AppState::new(settings).unwrap();
+    let j1 = state2.store.get_job("j1").unwrap().unwrap();
+    let j2 = state2.store.get_job("j2").unwrap().unwrap();
+    assert_eq!(j1.status, "failed");
+    assert_eq!(j2.status, "failed");
+    assert!(j1.error.unwrap().contains("restarted"));
+    assert!(state2.store.active_jobs().unwrap().is_empty());
+}
+
+#[test]
+fn corrupted_providers_json_fails_instead_of_silently_wiping() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("providers.json");
+    std::fs::write(&path, "{ invalid json").unwrap();
+    let err = subagent_gateway::providers::ProviderRegistry::load(path)
+        .err()
+        .expect("corrupted providers.json must error");
+    assert!(err.to_string().contains("invalid JSON"), "got: {err}");
+}
+
+#[tokio::test]
+async fn auth_enforces_token_with_url_decoded_sse_and_blocks_cross_origin() {
+    let dir = TempDir::new().unwrap();
+    let mut settings = Settings::from_env();
+    settings.data_dir = dir.path().to_path_buf();
+    settings.gateway_token = Some("tok+with/special=chars".to_string());
+    let state = AppState::new(settings).unwrap();
+    let gateway_url = start_fake(subagent_gateway::api::router(state)).await;
+    let http = reqwest::Client::new();
+
+    // Missing token -> 401
+    let r = http.get(format!("{gateway_url}/providers")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Query token rejected on non-SSE routes -> 401
+    let r = http
+        .get(format!(
+            "{gateway_url}/providers?token=tok%2Bwith%2Fspecial%3Dchars"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Bearer header succeeds -> 200
+    let r = http
+        .get(format!("{gateway_url}/providers"))
+        .header("Authorization", "Bearer tok+with/special=chars")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // URL-encoded query token works on SSE /events -> 200
+    let r = http
+        .get(format!(
+            "{gateway_url}/events?token=tok%2Bwith%2Fspecial%3Dchars"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Cross-origin request blocked -> 403
+    let r = http
+        .get(format!("{gateway_url}/providers"))
+        .header("Authorization", "Bearer tok+with/special=chars")
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn api_validates_empty_task_zero_turns_and_negative_limit() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let fake_url = start_fake(make_fake_app(true, false, false, false)).await;
+    add_provider(&state, "fake", &format!("{fake_url}/v1"), "openai_chat", &["model-a"]);
+    let gateway_url = start_fake(subagent_gateway::api::router(state)).await;
+    let http = reqwest::Client::new();
+
+    let r = http
+        .post(format!("{gateway_url}/jobs"))
+        .json(&json!({ "task": "   ", "model": "fake/model-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = http
+        .post(format!("{gateway_url}/jobs"))
+        .json(&json!({ "task": "hi", "model": "fake/model-a", "max_turns": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = http
+        .post(format!("{gateway_url}/jobs"))
+        .json(&json!({ "task": "hi", "model": "fake/model-a", "timeout_s": 1e308 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = http
+        .get(format!("{gateway_url}/jobs?limit=-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cancel_stops_a_slow_model_call_promptly() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let fake_url = start_fake(make_fake_app(true, false, false, false)).await;
+    add_provider(&state, "fake", &format!("{fake_url}/v1"), "openai_chat", &["slow"]);
+
+    let id = subagent_gateway::jobs::submit_job(
+        &state,
+        JobRequest {
+            model: Some("fake/slow".into()),
+            ..request("cancel me")
+        },
+        "test",
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let started = Instant::now();
+    assert!(subagent_gateway::jobs::cancel_job(&state, &id));
+    let job = wait_job(&state, &id).await;
+    assert_eq!(job.status, "cancelled");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancel waited for full 3s model reply: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn mcp_controls_full_provider_model_job_and_review_lifecycle() {
+    use subagent_gateway::mcp::{handle_rpc, GatewayClient};
+
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let fake_url = start_fake(make_fake_app(true, false, false, false)).await;
+    let gateway_url = start_fake(subagent_gateway::api::router(state)).await;
+    let client = GatewayClient::new(&gateway_url, None);
+
+    // 1. Initialize & list tools
+    let init = handle_rpc(
+        &client,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(init["result"]["serverInfo"]["name"], "subagent-gateway");
+
+    let list = handle_rpc(&client, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let tool_names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for required in [
+        "gateway_health",
+        "upsert_provider",
+        "detect_provider",
+        "set_provider_model",
+        "delete_provider",
+        "list_models",
+        "run_subagent",
+        "continue_job",
+        "list_reviews",
+        "accept_review",
+        "reject_review",
+    ] {
+        assert!(tool_names.contains(&required), "missing MCP tool: {required}");
+    }
+
+    let call = |id: u64, name: &str, args: Value| {
+        let client = client.clone();
+        let name = name.to_string();
+        async move {
+            let reply = handle_rpc(
+                &client,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["result"]["isError"], false, "tool {name} failed: {reply}");
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+            serde_json::from_str::<Value>(text).unwrap()
+        }
+    };
+
+    // 2. Register a brand new provider with base_url + api_key -> auto-detects protocol
+    let created = call(
+        3,
+        "upsert_provider",
+        json!({
+            "name": "harness-prov",
+            "base_url": format!("{fake_url}/v1"),
+            "api_key": "sk-test-literal",
+            "models": ["model-a", "model-b"]
+        }),
+    )
+    .await;
+    assert_eq!(created["detected_protocol"], "openai_chat");
+    assert_eq!(created["default_model"], "model-a");
+
+    // 3. Re-detect / fetch models and change default model
+    let updated = call(
+        4,
+        "set_provider_model",
+        json!({ "name": "harness-prov", "default_model": "model-b" }),
+    )
+    .await;
+    assert_eq!(updated["default_model"], "model-b");
+
+    let models = call(5, "list_models", json!({})).await;
+    assert!(models
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["provider"] == "harness-prov" && m["model"] == "model-b" && m["default"] == true));
+
+    // 4. Run subagent synchronously via MCP and inspect review
+    let run = call(
+        6,
+        "run_subagent",
+        json!({
+            "task": "hello from mcp",
+            "provider": "harness-prov",
+            "wait": true,
+            "wait_timeout_s": 15
+        }),
+    )
+    .await;
+    assert_eq!(run["timed_out"], false);
+    assert_eq!(run["job"]["status"], "done");
+    let job_id = run["id"].as_str().unwrap().to_string();
+    let review_key = run["review_key"].as_str().unwrap().to_string();
+    assert!(run["job"]["output"].as_str().unwrap().contains("model=model-b"));
+
+    // 5. Accept review via MCP
+    let accepted = call(
+        7,
+        "accept_review",
+        json!({ "id": job_id, "key": review_key, "note": "looks good" }),
+    )
+    .await;
+    assert_eq!(accepted["review"], "accepted");
+
+    // 6. Clean up provider via MCP
+    let deleted = call(8, "delete_provider", json!({ "name": "harness-prov" })).await;
+    assert_eq!(deleted["deleted"], "harness-prov");
+}
+
+#[tokio::test]
+async fn host_header_dns_rebinding_and_ipv6_ssrf_are_blocked() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let gateway_url = start_fake(subagent_gateway::api::router(state)).await;
+    let http = reqwest::Client::new();
+
+    for bad_host in ["evil.example", "[::1].evil.com", "127.0.0.1.evil.com"] {
+        let r = http
+            .get(format!("{gateway_url}/providers"))
+            .header("Host", bad_host)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "expected 403 for Host: {bad_host}");
+    }
+
+    let tools = build_tools(&ToolContext {
+        workspace: dir.path().to_path_buf(),
+        allow_shell: false,
+        allow_private_fetch: false,
+        shell_timeout_s: 5,
+        secret_env_vars: Vec::new(),
+        cancel: None,
+        writes: WriteLog::default(),
+    });
+    for blocked in [
+        "http://[::1]:8077/jobs",
+        "http://0.1.2.3/secret",
+        "http://localhost.:8077/providers",
+    ] {
+        let out = execute(&tools, "web_fetch", json!({ "url": blocked })).await;
+        assert!(out.starts_with("error:"), "expected SSRF block for {blocked}, got: {out}");
+    }
+}
+
+#[tokio::test]
+async fn provider_validation_patch_and_cli_gate_work() {
+    let dir = TempDir::new().unwrap();
+    let mut settings = Settings::from_env();
+    settings.data_dir = dir.path().to_path_buf();
+    settings.gateway_token = None;
+    settings.allow_cli_providers = false;
+    let state = AppState::new(settings).unwrap();
+    let gateway_url = start_fake(subagent_gateway::api::router(state)).await;
+    let http = reqwest::Client::new();
+
+    // CLI provider rejected when SUBAGENT_ALLOW_CLI_PROVIDERS=0
+    let r = http
+        .post(format!("{gateway_url}/providers"))
+        .json(&json!({ "name": "cli-blocked", "protocol": "cli", "command": ["echo"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // Invalid protocol & name rejected
+    let r = http
+        .post(format!("{gateway_url}/providers"))
+        .json(&json!({ "name": "bad/name", "base_url": "http://127.0.0.1:9/v1", "protocol": "openai_chat" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    let r = http
+        .post(format!("{gateway_url}/providers"))
+        .json(&json!({ "name": "p1", "base_url": "http://127.0.0.1:9/v1", "protocol": "bogus" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Explicit provider + instant PATCH default_model without probing dead URL
+    let r = http
+        .post(format!("{gateway_url}/providers"))
+        .json(&json!({
+            "name": "p1",
+            "base_url": "http://127.0.0.1:9/v1",
+            "protocol": "openai_chat",
+            "models": ["m1", "m2"],
+            "default_model": "m1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let started = Instant::now();
+    let r = http
+        .patch(format!("{gateway_url}/providers/p1"))
+        .json(&json!({ "default_model": "m2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["default_model"], "m2");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_npm_cmd_shim_runs_node_directly_without_cmd_injection() {
+    let dir = TempDir::new().unwrap();
+    let script = dir.path().join("shim_target.js");
+    std::fs::write(
+        &script,
+        "const last = process.argv[process.argv.length - 1]; console.log('NODE_OK:' + last.includes('&'));",
+    )
+    .unwrap();
+    // Standard npm .cmd shim shape: mentions "%dp0%\node.exe" BEFORE the .js script.
+    let shim = dir.path().join("fake-agent.cmd");
+    std::fs::write(
+        &shim,
+        "@ECHO off\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n)\r\n\"%_prog%\" \"%dp0%\\shim_target.js\" %*\r\n",
+    )
+    .unwrap();
+
+    let state = make_state(&dir.path().join("data"));
+    let mut provider = add_provider(&state, "npm-cli", "", "cli", &[]);
+    provider.command = Some(vec![shim.to_string_lossy().to_string()]);
+    state.registry.upsert(provider).unwrap();
+
+    // Prompt has cmd metacharacters (& |) and newlines: only succeeds if node.exe runs directly.
+    let job = run_task(&state, request("line1 & echo injected\nline2 | whoami")).await;
+    assert_eq!(job.status, "done", "error: {:?}", job.error);
+    assert_eq!(job.output.as_deref(), Some("NODE_OK:true"));
 }

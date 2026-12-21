@@ -83,12 +83,22 @@ pub struct ProviderRegistry {
 }
 
 impl ProviderRegistry {
-    pub fn load(path: PathBuf) -> Self {
-        let providers = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<ProviderFile>(&text).ok())
-            .map(|file| file.providers)
-            .unwrap_or_default();
+    pub fn load(path: PathBuf) -> AppResult<Self> {
+        let providers = if path.exists() {
+            let text = fs::read_to_string(&path).map_err(|error| {
+                AppError::Internal(format!("could not read {}: {error}", path.display()))
+            })?;
+            serde_json::from_str::<ProviderFile>(&text)
+                .map_err(|error| {
+                    AppError::Internal(format!(
+                        "invalid JSON in {}: {error} (refusing to start and overwrite it)",
+                        path.display()
+                    ))
+                })?
+                .providers
+        } else {
+            Vec::new()
+        };
         let providers: Vec<Provider> = providers
             .into_iter()
             .map(|mut provider| {
@@ -116,10 +126,31 @@ impl ProviderRegistry {
             .into_iter()
             .map(|provider| (provider.name.clone(), provider))
             .collect();
-        Self {
+        Ok(Self {
             path,
             inner: RwLock::new(map),
+        })
+    }
+
+    /// Environment variable names holding provider API keys, so subagent shell
+    /// commands can strip them.
+    pub fn secret_env_vars(&self) -> Vec<String> {
+        let mut vars = Vec::new();
+        for provider in self.list() {
+            if let Some(name) = provider.api_key_env {
+                if !name.is_empty() && !vars.contains(&name) {
+                    vars.push(name);
+                }
+            } else if let Some(raw) = provider.api_key {
+                if let Some(rest) = raw.strip_prefix('$') {
+                    let name = rest.trim_start_matches('{').trim_end_matches('}').to_string();
+                    if !name.is_empty() && !vars.contains(&name) {
+                        vars.push(name);
+                    }
+                }
+            }
         }
+        vars
     }
 
     pub fn list(&self) -> Vec<Provider> {
@@ -136,9 +167,11 @@ impl ProviderRegistry {
     }
 
     pub fn upsert(&self, provider: Provider) -> AppResult<Provider> {
-        let mut map = self.inner.write().unwrap();
-        map.insert(provider.name.clone(), provider.clone());
-        self.save(&map)?;
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = map.clone();
+        next.insert(provider.name.clone(), provider.clone());
+        self.save(&next)?;
+        *map = next;
         Ok(provider)
     }
 
@@ -148,32 +181,59 @@ impl ProviderRegistry {
         protocol: Option<&str>,
         discovered: Vec<String>,
     ) -> AppResult<Provider> {
-        let mut map = self.inner.write().unwrap();
-        let provider = map
+        self.update_detection_with_mode(name, protocol, discovered, false)
+    }
+
+    pub fn update_detection_with_mode(
+        &self,
+        name: &str,
+        protocol: Option<&str>,
+        discovered: Vec<String>,
+        replace_models: bool,
+    ) -> AppResult<Provider> {
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = map.clone();
+        let provider = next
             .get_mut(name)
             .ok_or_else(|| AppError::NotFound(format!("unknown provider: {name}")))?;
         if let Some(protocol) = protocol {
             provider.detected_protocol = Some(protocol.to_string());
         }
-        for model in discovered {
-            if !provider.models.contains(&model) {
-                provider.models.push(model);
+        if replace_models && !discovered.is_empty() {
+            provider.models = discovered;
+        } else {
+            for model in discovered {
+                if !provider.models.contains(&model) {
+                    provider.models.push(model);
+                }
             }
         }
-        if provider.default_model.is_none() {
+        if provider.default_model.is_none()
+            || (replace_models
+                && !provider.models.is_empty()
+                && !provider
+                    .default_model
+                    .as_deref()
+                    .is_some_and(|d| provider.models.iter().any(|m| m == d)))
+        {
             provider.default_model = provider.models.first().cloned();
         }
         let out = provider.clone();
-        self.save(&map)?;
+        self.save(&next)?;
+        *map = next;
         Ok(out)
     }
 
     pub fn delete(&self, name: &str) -> AppResult<()> {
-        let mut map = self.inner.write().unwrap();
-        if map.remove(name).is_none() {
+        let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !map.contains_key(name) {
             return Err(AppError::NotFound(format!("unknown provider: {name}")));
         }
-        self.save(&map)
+        let mut next = map.clone();
+        next.remove(name);
+        self.save(&next)?;
+        *map = next;
+        Ok(())
     }
 
     /// Turn an optional (provider, model) pair into a concrete one.

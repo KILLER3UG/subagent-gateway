@@ -8,6 +8,7 @@ pub mod dto;
 pub mod error;
 pub mod events;
 pub mod jobs;
+pub mod mcp;
 pub mod messages;
 pub mod providers;
 pub mod review;

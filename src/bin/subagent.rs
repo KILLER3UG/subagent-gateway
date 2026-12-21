@@ -1,28 +1,98 @@
-//! `subagent`: CLI client for the gateway, for harnesses and humans.
+//! `subagent`: CLI client and native MCP server for the gateway.
 //!
-//! Other agent harnesses (Claude Code, Codex, Gemini CLI) call this through
-//! their shell tool to spawn subagents: point one at a folder, give it a task,
-//! and get the final answer back on stdout.
+//! Other agent harnesses (Claude Code, Codex, Gemini CLI, Cursor, Antigravity)
+//! can control every aspect of subagent-gateway either through this CLI
+//! (optionally with `--json`) or through `subagent mcp` (stdio MCP server).
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
+use subagent_gateway::mcp::{encode_component, serve_stdio, GatewayClient};
 
 #[derive(Parser)]
-#[command(name = "subagent", about = "Run tasks on the subagent gateway")]
+#[command(name = "subagent", about = "Control and run tasks on the subagent gateway")]
 struct Cli {
     /// Gateway base URL
     #[arg(long, env = "SUBAGENT_URL", default_value = "http://127.0.0.1:8077", global = true)]
     url: String,
-    /// Bearer token, when the gateway requires one
+    /// Bearer token, when the gateway requires one (falls back to SUBAGENT_TOKEN or GATEWAY_TOKEN)
     #[arg(long, env = "SUBAGENT_TOKEN", global = true)]
     token: Option<String>,
+    /// Output machine-readable JSON instead of human-formatted text
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
+enum ProviderCommand {
+    /// List registered providers
+    List,
+    /// Show details for one provider
+    Show { name: String },
+    /// Register or update a provider (auto-detects protocol and fetches models)
+    #[command(visible_alias = "set")]
+    Add {
+        /// Unique provider name (no slashes or spaces)
+        name: String,
+        /// Base API URL (e.g. https://api.openai.com/v1, http://localhost:1234/v1)
+        #[arg(long)]
+        base_url: Option<String>,
+        /// API key literal or $ENV_VAR reference (prefer --api-key-env)
+        #[arg(long, conflicts_with_all = ["api_key_env", "api_key_stdin"])]
+        api_key: Option<String>,
+        /// Read API key from stdin (avoids shell history)
+        #[arg(long, conflicts_with_all = ["api_key", "api_key_env"])]
+        api_key_stdin: bool,
+        /// Environment variable name holding the API key
+        #[arg(long, conflicts_with_all = ["api_key", "api_key_stdin"])]
+        api_key_env: Option<String>,
+        /// Wire protocol: auto, openai_chat, openai_responses, anthropic, gemini, cli
+        #[arg(long)]
+        protocol: Option<String>,
+        /// Default model id to configure
+        #[arg(long, visible_alias = "default-model")]
+        model: Option<String>,
+        /// Explicit comma-separated model list (omit to auto-fetch from /models)
+        #[arg(long)]
+        models: Option<String>,
+        /// Per-reply timeout in seconds
+        #[arg(long)]
+        timeout: Option<f64>,
+        /// Max output tokens (used by Anthropic)
+        #[arg(long)]
+        max_tokens: Option<u32>,
+        /// For --protocol cli: command and fixed args (repeat flag: --command-arg claude --command-arg -p)
+        #[arg(long = "command-arg")]
+        command_args: Vec<String>,
+    },
+    /// Probe protocol and fetch available models from the provider's /models endpoint
+    #[command(visible_alias = "fetch-models")]
+    Detect {
+        name: String,
+        /// Replace the existing model list with the freshly discovered models
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Set a provider's default model (and optionally replace its model list)
+    SetModel {
+        name: String,
+        /// Model id to set as default
+        model: String,
+        /// Optional comma-separated replacement model list
+        #[arg(long)]
+        models: Option<String>,
+    },
+    /// Remove a registered provider
+    #[command(visible_alias = "delete")]
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
 enum Command {
+    /// Check gateway health
+    Health,
     /// Start a subagent and wait for its answer
     Run {
         /// What the subagent should do (or use --task-file)
@@ -69,6 +139,8 @@ enum Command {
     List {
         #[arg(long)]
         status: Option<String>,
+        #[arg(long)]
+        limit: Option<i64>,
     },
     /// Show a job's transcript
     Show {
@@ -77,8 +149,35 @@ enum Command {
         #[arg(long)]
         follow: bool,
     },
+    /// Send a follow-up message to continue a finished job
+    Send {
+        id: String,
+        /// Follow-up message (or use --message-file)
+        #[arg(required_unless_present = "message_file", conflicts_with = "message_file")]
+        message: Option<String>,
+        /// Read the follow-up message from a file ("-" for stdin)
+        #[arg(long)]
+        message_file: Option<String>,
+        /// Wait for the continuation run to finish
+        #[arg(long)]
+        wait: bool,
+        /// Print live events while waiting (implies --wait)
+        #[arg(long)]
+        follow: bool,
+        /// Max seconds to wait (exit code 2 on timeout)
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
     /// Ask a running subagent to stop
     Cancel { id: String },
+    /// List jobs in the review queue
+    Reviews {
+        /// Filter by review state: pending, accepted, rejected
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        limit: Option<i64>,
+    },
     /// Show what a subagent changed and ran, to check before accepting
     Review { id: String },
     /// Accept a subagent's work after reviewing it
@@ -114,53 +213,19 @@ enum Command {
         #[arg(long)]
         timeout: Option<u64>,
     },
-    /// List providers
+    /// Manage providers (add, show, detect/fetch-models, set-model, remove)
+    Provider {
+        #[command(subcommand)]
+        action: ProviderCommand,
+    },
+    /// List providers (shortcut for `subagent provider list`)
     Providers,
     /// List models
     Models,
     /// Open the dashboard in a browser
     Dashboard,
-}
-
-struct Client {
-    base: String,
-    token: Option<String>,
-    http: reqwest::Client,
-}
-
-impl Client {
-    fn new(base: &str, token: Option<String>) -> Self {
-        Self {
-            base: base.trim_end_matches('/').to_string(),
-            token,
-            http: reqwest::Client::new(),
-        }
-    }
-
-    async fn call(
-        &self,
-        method: reqwest::Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<Value, String> {
-        let mut request = self.http.request(method, format!("{}{}", self.base, path));
-        if let Some(token) = &self.token {
-            request = request.header("Authorization", format!("Bearer {token}"));
-        }
-        if let Some(body) = body {
-            request = request.json(&body);
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|error| format!("could not reach {}: {error}", self.base))?;
-        let status = response.status();
-        let text = response.text().await.map_err(|error| error.to_string())?;
-        if !status.is_success() {
-            return Err(format!("HTTP {}: {}", status.as_u16(), text));
-        }
-        serde_json::from_str(&text).map_err(|error| format!("bad JSON: {error}"))
-    }
+    /// Start a stdio MCP (Model Context Protocol) server exposing all gateway controls
+    Mcp,
 }
 
 fn die(message: impl std::fmt::Display) -> ! {
@@ -173,6 +238,44 @@ fn truncate(text: &str, max: usize) -> String {
         text.to_string()
     } else {
         text.chars().take(max).collect::<String>() + "..."
+    }
+}
+
+fn print_json(value: &Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+    );
+}
+
+fn print_provider_row(provider: &Value) {
+    let protocol = provider["detected_protocol"]
+        .as_str()
+        .or_else(|| provider["protocol"].as_str())
+        .unwrap_or("?");
+    let default_model = provider["default_model"].as_str().unwrap_or("-");
+    println!(
+        "{:<16} {:<16} {:<40} {:<18} default={}  models=[{}]",
+        provider["name"].as_str().unwrap_or(""),
+        protocol,
+        provider["base_url"].as_str().unwrap_or(""),
+        match provider["api_key_source"].as_str() {
+            Some("file") => "key: PLAIN TEXT".to_string(),
+            Some(source) => format!("key: {source}"),
+            None => "key: none".to_string(),
+        },
+        default_model,
+        provider["models"]
+            .as_array()
+            .map(|models| models
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "))
+            .unwrap_or_default()
+    );
+    if let Some(warning) = provider["api_key_warning"].as_str() {
+        eprintln!("  warning: {warning}");
     }
 }
 
@@ -212,11 +315,17 @@ fn print_event(event: &Value) {
 }
 
 /// Poll until the job ends. `None` when `deadline` passes first.
-async fn wait_for(client: &Client, id: &str, follow: bool, deadline: Option<Instant>) -> Option<Value> {
+async fn wait_for(
+    client: &GatewayClient,
+    id: &str,
+    follow: bool,
+    deadline: Option<Instant>,
+) -> Option<Value> {
     let mut seen = 0i64;
+    let encoded = encode_component(id);
     loop {
         let job = match client
-            .call(reqwest::Method::GET, &format!("/jobs/{id}"), None)
+            .call(reqwest::Method::GET, &format!("/jobs/{encoded}"), None)
             .await
         {
             Ok(job) => job,
@@ -304,9 +413,15 @@ fn print_review(review: &Value) {
         if !skipped.is_empty() {
             eprintln!("  (not checked: {})", skipped.join(", "));
         }
-        let outside = report["outside_changes"].as_array().cloned().unwrap_or_default();
+        let outside = report["outside_changes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         if !outside.is_empty() {
-            eprintln!("changed outside this job while it ran (not its work): {}", outside.len());
+            eprintln!(
+                "changed outside this job while it ran (not its work): {}",
+                outside.len()
+            );
             for file in &outside {
                 eprintln!(
                     "  {:<9} {}",
@@ -329,7 +444,10 @@ fn print_review(review: &Value) {
             let code = command["exit_code"]
                 .as_i64()
                 .map_or("no exit code".to_string(), |code| format!("exit {code}"));
-            eprintln!("  [{code}] {}", command["command"].as_str().unwrap_or("?"));
+            eprintln!(
+                "  [{code}] {}",
+                command["command"].as_str().unwrap_or("?")
+            );
             if command["exit_code"] != 0 {
                 for line in command["output"].as_str().unwrap_or("").lines() {
                     eprintln!("      {line}");
@@ -359,19 +477,31 @@ fn list(value: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-async fn show_review(client: &Client, id: &str) {
+async fn show_review(client: &GatewayClient, id: &str, as_json: bool) {
+    let encoded = encode_component(id);
     match client
-        .call(reqwest::Method::GET, &format!("/jobs/{id}/review"), None)
+        .call(reqwest::Method::GET, &format!("/jobs/{encoded}/review"), None)
         .await
     {
-        Ok(review) => print_review(&review),
+        Ok(review) => {
+            if as_json {
+                print_json(&review);
+            } else {
+                print_review(&review);
+            }
+        }
         Err(error) => die(format!("could not load the review: {error}")),
     }
 }
 
-async fn decide(client: &Client, id: &str, body: Value) -> Value {
+async fn decide(client: &GatewayClient, id: &str, body: Value) -> Value {
+    let encoded = encode_component(id);
     match client
-        .call(reqwest::Method::POST, &format!("/jobs/{id}/review"), Some(body))
+        .call(
+            reqwest::Method::POST,
+            &format!("/jobs/{encoded}/review"),
+            Some(body),
+        )
         .await
     {
         Ok(job) => job,
@@ -379,26 +509,51 @@ async fn decide(client: &Client, id: &str, body: Value) -> Value {
     }
 }
 
-/// Wait for a run, print its answer on stdout and its review on stderr.
+/// Wait for a run, print its answer on stdout and its review on stderr (or JSON).
 /// Exits 1 when the run failed, 2 when `deadline` passed first.
-async fn finish_run(client: &Client, id: &str, follow: bool, deadline: Option<Instant>) {
+async fn finish_run(
+    client: &GatewayClient,
+    id: &str,
+    follow: bool,
+    deadline: Option<Instant>,
+    as_json: bool,
+    extra: Option<(&Option<String>, &Value)>,
+) {
     let Some(job) = wait_for(client, id, follow, deadline).await else {
-        eprintln!("job {id} is still running; `subagent wait {id}` waits again");
+        if as_json {
+            print_json(&json!({ "id": id, "timed_out": true }));
+        } else {
+            eprintln!("job {id} is still running; `subagent wait {id}` waits again");
+        }
         std::process::exit(2);
     };
     let status = job.get("status").and_then(Value::as_str).unwrap_or("");
     let done = status == "done";
-    if done {
-        if let Some(output) = job.get("output").and_then(Value::as_str) {
-            println!("{output}");
+    if as_json {
+        let encoded = encode_component(id);
+        let review = client
+            .call(reqwest::Method::GET, &format!("/jobs/{encoded}/review"), None)
+            .await
+            .ok();
+        let mut out = json!({ "job": job, "review": review });
+        if let Some((key, warnings)) = extra {
+            out["review_key"] = json!(key);
+            out["warnings"] = warnings.clone();
         }
+        print_json(&out);
     } else {
-        eprintln!(
-            "{}",
-            job.get("error").and_then(Value::as_str).unwrap_or(status)
-        );
+        if done {
+            if let Some(output) = job.get("output").and_then(Value::as_str) {
+                println!("{output}");
+            }
+        } else {
+            eprintln!(
+                "{}",
+                job.get("error").and_then(Value::as_str).unwrap_or(status)
+            );
+        }
+        show_review(client, id, false).await;
     }
-    show_review(client, id).await;
     if !done {
         std::process::exit(1);
     }
@@ -414,24 +569,76 @@ fn read_text(path: &str, what: &str) -> String {
     result.unwrap_or_else(|error| die(format!("could not read the {what} from {path}: {error}")))
 }
 
-fn open_browser(url: &str) {
+fn open_browser(raw_url: &str) {
+    let parsed = reqwest::Url::parse(raw_url)
+        .unwrap_or_else(|error| die(format!("invalid dashboard URL '{raw_url}': {error}")));
+    if !matches!(parsed.scheme(), "http" | "https") {
+        die(format!(
+            "refusing to open non-http(s) URL: {}",
+            parsed.scheme()
+        ));
+    }
+    let safe_url = parsed.as_str();
+    if safe_url
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '"' | '&' | '|' | '<' | '>' | '^' | '%'))
+    {
+        die("refusing to open URL containing unsafe shell characters");
+    }
     #[cfg(windows)]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+    let _ = std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", safe_url])
         .status();
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).status();
+    let _ = std::process::Command::new("open").arg(safe_url).status();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).status();
+    let _ = std::process::Command::new("xdg-open").arg(safe_url).status();
+}
+
+fn parse_csv(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
 }
 
 #[tokio::main]
 async fn main() {
+    dotenvy::dotenv().ok();
     let cli = Cli::parse();
+    let token = cli
+        .token
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("GATEWAY_TOKEN")
+                .ok()
+                .filter(|v| !v.is_empty())
+        });
     let url = cli.url.clone();
-    let client = Client::new(&cli.url, cli.token);
+    let as_json = cli.json;
+    let client = GatewayClient::new(&cli.url, token.clone());
 
     match cli.command {
+        Command::Health => {
+            let reply = client
+                .call(reqwest::Method::GET, "/health", None)
+                .await
+                .unwrap_or_else(|error| die(error));
+            if as_json {
+                print_json(&reply);
+            } else {
+                println!(
+                    "ok ({} — {})",
+                    url,
+                    reply["status"].as_str().unwrap_or("ok")
+                );
+            }
+        }
+        Command::Mcp => {
+            if let Err(error) = serve_stdio(&url, token).await {
+                die(error);
+            }
+        }
         Command::Run {
             task,
             task_file,
@@ -448,6 +655,9 @@ async fn main() {
             detach,
             follow,
         } => {
+            if task_file.as_deref() == Some("-") && context_file.as_deref() == Some("-") {
+                die("cannot read both --task-file and --context-file from stdin ('-')");
+            }
             let task = match (task, task_file) {
                 (Some(task), _) => task,
                 (None, Some(path)) => read_text(&path, "task"),
@@ -456,16 +666,13 @@ async fn main() {
             if task.trim().is_empty() {
                 die("the task is empty");
             }
-            let context = context.or_else(|| context_file.map(|path| read_text(&path, "context")));
+            let context =
+                context.or_else(|| context_file.map(|path| read_text(&path, "context")));
             let tools = tools.map(|tools| {
                 if tools == "*" {
                     vec!["*".to_string()]
                 } else {
-                    tools
-                        .split(',')
-                        .map(|tool| tool.trim().to_string())
-                        .filter(|tool| !tool.is_empty())
-                        .collect()
+                    parse_csv(&tools)
                 }
             });
             let body = json!({
@@ -480,38 +687,69 @@ async fn main() {
                 "max_turns": max_turns,
                 "timeout_s": timeout,
             });
-            let job = match client.call(reqwest::Method::POST, "/jobs", Some(body)).await {
-                Ok(job) => job,
-                Err(error) => die(error),
-            };
+            let job = client
+                .call(reqwest::Method::POST, "/jobs", Some(body))
+                .await
+                .unwrap_or_else(|error| die(error));
             let id = job
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            // Shown up front: if this process is killed while waiting, the key
-            // would otherwise be lost.
-            let key = job.get("review_key").and_then(Value::as_str);
-            eprintln!("job {id}");
-            eprintln!("review key {} (needed to accept or reject; not shown again later)", key.unwrap_or("?"));
-            for warning in list(&job["warnings"]) {
-                eprintln!("warning: {warning}");
+            let key = job
+                .get("review_key")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let warnings = job.get("warnings").cloned().unwrap_or_else(|| json!([]));
+            if !as_json {
+                eprintln!("job {id}");
+                eprintln!(
+                    "review key {} (needed to accept or reject; not shown again later)",
+                    key.as_deref().unwrap_or("?")
+                );
+                for warning in list(&warnings) {
+                    eprintln!("warning: {warning}");
+                }
             }
             if detach {
-                println!("{id}");
+                if as_json {
+                    print_json(&job);
+                } else {
+                    println!("{id}");
+                }
                 return;
             }
-            finish_run(&client, &id, follow, None).await;
+            finish_run(
+                &client,
+                &id,
+                follow && !as_json,
+                None,
+                as_json,
+                Some((&key, &warnings)),
+            )
+            .await;
         }
-        Command::List { status } => {
-            let path = match status {
-                Some(status) => format!("/jobs?status={status}"),
-                None => "/jobs".to_string(),
+        Command::List { status, limit } => {
+            let mut params = Vec::new();
+            if let Some(status) = status {
+                params.push(format!("status={}", encode_component(&status)));
+            }
+            if let Some(limit) = limit {
+                params.push(format!("limit={limit}"));
+            }
+            let path = if params.is_empty() {
+                "/jobs".to_string()
+            } else {
+                format!("/jobs?{}", params.join("&"))
             };
-            let jobs = match client.call(reqwest::Method::GET, &path, None).await {
-                Ok(jobs) => jobs,
-                Err(error) => die(error),
-            };
+            let jobs = client
+                .call(reqwest::Method::GET, &path, None)
+                .await
+                .unwrap_or_else(|error| die(error));
+            if as_json {
+                print_json(&jobs);
+                return;
+            }
             for job in jobs.as_array().cloned().unwrap_or_default() {
                 println!(
                     "{}  {:<9} {:<24} {}",
@@ -527,17 +765,21 @@ async fn main() {
             }
         }
         Command::Show { id, follow } => {
+            let encoded = encode_component(&id);
             let job = if follow {
-                wait_for(&client, &id, true, None).await.unwrap_or_default()
-            } else {
-                match client
-                    .call(reqwest::Method::GET, &format!("/jobs/{id}"), None)
+                wait_for(&client, &id, !as_json, None)
                     .await
-                {
-                    Ok(job) => job,
-                    Err(error) => die(error),
-                }
+                    .unwrap_or_default()
+            } else {
+                client
+                    .call(reqwest::Method::GET, &format!("/jobs/{encoded}"), None)
+                    .await
+                    .unwrap_or_else(|error| die(error))
             };
+            if as_json {
+                print_json(&job);
+                return;
+            }
             println!(
                 "job {}  [{}]",
                 job["id"].as_str().unwrap_or(""),
@@ -564,24 +806,106 @@ async fn main() {
                 eprintln!("\n--- error ---\n{error}");
             }
         }
-        Command::Cancel { id } => {
-            match client
-                .call(reqwest::Method::POST, &format!("/jobs/{id}/cancel"), None)
+        Command::Send {
+            id,
+            message,
+            message_file,
+            wait,
+            follow,
+            timeout,
+        } => {
+            let text = match (message, message_file) {
+                (Some(text), _) => text,
+                (None, Some(path)) => read_text(&path, "message"),
+                (None, None) => die("give a message, or --message-file"),
+            };
+            if text.trim().is_empty() {
+                die("the message is empty");
+            }
+            let encoded = encode_component(&id);
+            let reply = client
+                .call(
+                    reqwest::Method::POST,
+                    &format!("/jobs/{encoded}/messages"),
+                    Some(json!({ "message": text })),
+                )
                 .await
-            {
-                Ok(reply) => println!("{reply}"),
-                Err(error) => die(error),
+                .unwrap_or_else(|error| die(error));
+            if wait || follow {
+                let deadline =
+                    timeout.map(|seconds| Instant::now() + Duration::from_secs(seconds));
+                finish_run(&client, &id, follow && !as_json, deadline, as_json, None).await;
+            } else if as_json {
+                print_json(&reply);
+            } else {
+                println!("continued {id}");
             }
         }
-        Command::Review { id } => show_review(&client, &id).await,
-        Command::Wait { id, follow, timeout } => {
+        Command::Cancel { id } => {
+            let encoded = encode_component(&id);
+            let reply = client
+                .call(reqwest::Method::POST, &format!("/jobs/{encoded}/cancel"), None)
+                .await
+                .unwrap_or_else(|error| die(error));
+            if as_json {
+                print_json(&reply);
+            } else {
+                println!("{reply}");
+            }
+        }
+        Command::Reviews { state, limit } => {
+            let mut params = Vec::new();
+            if let Some(state) = state {
+                params.push(format!("state={}", encode_component(&state)));
+            }
+            if let Some(limit) = limit {
+                params.push(format!("limit={limit}"));
+            }
+            let path = if params.is_empty() {
+                "/reviews".to_string()
+            } else {
+                format!("/reviews?{}", params.join("&"))
+            };
+            let reviews = client
+                .call(reqwest::Method::GET, &path, None)
+                .await
+                .unwrap_or_else(|error| die(error));
+            if as_json {
+                print_json(&reviews);
+                return;
+            }
+            for item in reviews.as_array().cloned().unwrap_or_default() {
+                let job = &item["job"];
+                let flags = item["concerns"].as_array().map_or(0, Vec::len);
+                println!(
+                    "{}  {:<9} {:<9} run {}  files={}  flags={}  {}",
+                    job["id"].as_str().unwrap_or(""),
+                    job["review"].as_str().unwrap_or("-"),
+                    job["status"].as_str().unwrap_or(""),
+                    item["round"],
+                    item["files"],
+                    flags,
+                    truncate(job["task"].as_str().unwrap_or(""), 50)
+                );
+            }
+        }
+        Command::Review { id } => show_review(&client, &id, as_json).await,
+        Command::Wait {
+            id,
+            follow,
+            timeout,
+        } => {
             let deadline = timeout.map(|seconds| Instant::now() + Duration::from_secs(seconds));
-            finish_run(&client, &id, follow, deadline).await;
+            finish_run(&client, &id, follow && !as_json, deadline, as_json, None).await;
         }
         Command::Accept { id, key, note } => {
             let body = json!({ "decision": "accept", "key": key, "note": note });
-            decide(&client, &id, body).await;
-            println!("accepted {id}");
+            let job = decide(&client, &id, body).await;
+            if as_json {
+                print_json(&job);
+            } else {
+                println!("accepted {id}");
+            }
         }
         Command::Reject {
             id,
@@ -590,56 +914,199 @@ async fn main() {
             retry,
             detach,
         } => {
-            let body = json!({ "decision": "reject", "key": key, "note": note, "retry": retry });
-            decide(&client, &id, body).await;
+            let body =
+                json!({ "decision": "reject", "key": key, "note": note, "retry": retry });
+            let job = decide(&client, &id, body).await;
             if detach {
-                eprintln!("rejected {id}; the subagent is trying again. `subagent wait {id}` waits for it");
-                println!("{id}");
+                if as_json {
+                    print_json(&job);
+                } else {
+                    eprintln!(
+                        "rejected {id}; the subagent is trying again. `subagent wait {id}` waits for it"
+                    );
+                    println!("{id}");
+                }
             } else if retry {
-                finish_run(&client, &id, false, None).await;
+                finish_run(&client, &id, false, None, as_json, None).await;
+            } else if as_json {
+                print_json(&job);
             } else {
                 println!("rejected {id}");
             }
         }
-        Command::Providers => {
-            let providers = match client.call(reqwest::Method::GET, "/providers", None).await {
-                Ok(providers) => providers,
-                Err(error) => die(error),
-            };
-            for provider in providers.as_array().cloned().unwrap_or_default() {
-                let protocol = provider["detected_protocol"]
-                    .as_str()
-                    .or_else(|| provider["protocol"].as_str())
-                    .unwrap_or("?");
-                println!(
-                    "{:<16} {:<16} {:<42} {:<20} {}",
-                    provider["name"].as_str().unwrap_or(""),
-                    protocol,
-                    provider["base_url"].as_str().unwrap_or(""),
-                    match provider["api_key_source"].as_str() {
-                        Some("file") => "key: PLAIN TEXT".to_string(),
-                        Some(source) => format!("key: {source}"),
-                        None => "key: none".to_string(),
-                    },
-                    provider["models"]
-                        .as_array()
-                        .map(|models| models
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", "))
-                        .unwrap_or_default()
-                );
-                if let Some(warning) = provider["api_key_warning"].as_str() {
-                    eprintln!("  warning: {warning}");
+        Command::Provider { action } => match action {
+            ProviderCommand::List => {
+                let providers = client
+                    .call(reqwest::Method::GET, "/providers", None)
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&providers);
+                    return;
                 }
+                for provider in providers.as_array().cloned().unwrap_or_default() {
+                    print_provider_row(&provider);
+                }
+            }
+            ProviderCommand::Show { name } => {
+                let encoded = encode_component(&name);
+                let provider = client
+                    .call(reqwest::Method::GET, &format!("/providers/{encoded}"), None)
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&provider);
+                } else {
+                    print_provider_row(&provider);
+                }
+            }
+            ProviderCommand::Add {
+                name,
+                base_url,
+                api_key,
+                api_key_stdin,
+                api_key_env,
+                protocol,
+                model,
+                models,
+                timeout,
+                max_tokens,
+                command_args,
+            } => {
+                let api_key = if api_key_stdin {
+                    Some(
+                        read_text("-", "API key")
+                            .trim_end_matches(&['\r', '\n'][..])
+                            .to_string(),
+                    )
+                } else {
+                    api_key
+                };
+                let models = models.map(|raw| parse_csv(&raw));
+                let command = if command_args.is_empty() {
+                    None
+                } else {
+                    Some(command_args)
+                };
+                let mut body = json!({ "name": name });
+                let obj = body.as_object_mut().unwrap();
+                if let Some(v) = base_url {
+                    obj.insert("base_url".into(), json!(v));
+                }
+                if let Some(v) = api_key {
+                    obj.insert("api_key".into(), json!(v));
+                }
+                if let Some(v) = api_key_env {
+                    obj.insert("api_key_env".into(), json!(v));
+                }
+                if let Some(v) = protocol {
+                    obj.insert("protocol".into(), json!(v));
+                }
+                if let Some(v) = models {
+                    obj.insert("models".into(), json!(v));
+                }
+                if let Some(v) = model {
+                    obj.insert("default_model".into(), json!(v));
+                }
+                if let Some(v) = timeout {
+                    obj.insert("timeout_s".into(), json!(v));
+                }
+                if let Some(v) = max_tokens {
+                    obj.insert("max_tokens".into(), json!(v));
+                }
+                if let Some(v) = command {
+                    obj.insert("command".into(), json!(v));
+                }
+                let saved = client
+                    .call(reqwest::Method::POST, "/providers", Some(body))
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&saved);
+                } else {
+                    print_provider_row(&saved);
+                }
+            }
+            ProviderCommand::Detect { name, replace } => {
+                let encoded = encode_component(&name);
+                let path = if replace {
+                    format!("/providers/{encoded}/detect?replace=true")
+                } else {
+                    format!("/providers/{encoded}/detect")
+                };
+                let updated = client
+                    .call(reqwest::Method::POST, &path, None)
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&updated);
+                } else {
+                    print_provider_row(&updated);
+                }
+            }
+            ProviderCommand::SetModel {
+                name,
+                model,
+                models,
+            } => {
+                let encoded = encode_component(&name);
+                let mut body = json!({ "default_model": model });
+                if let Some(raw) = models {
+                    body["models"] = json!(parse_csv(&raw));
+                }
+                let updated = client
+                    .call(
+                        reqwest::Method::PATCH,
+                        &format!("/providers/{encoded}"),
+                        Some(body),
+                    )
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&updated);
+                } else {
+                    print_provider_row(&updated);
+                }
+            }
+            ProviderCommand::Remove { name } => {
+                let encoded = encode_component(&name);
+                let deleted = client
+                    .call(
+                        reqwest::Method::DELETE,
+                        &format!("/providers/{encoded}"),
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|error| die(error));
+                if as_json {
+                    print_json(&deleted);
+                } else {
+                    println!("removed provider {name}");
+                }
+            }
+        },
+        Command::Providers => {
+            let providers = client
+                .call(reqwest::Method::GET, "/providers", None)
+                .await
+                .unwrap_or_else(|error| die(error));
+            if as_json {
+                print_json(&providers);
+                return;
+            }
+            for provider in providers.as_array().cloned().unwrap_or_default() {
+                print_provider_row(&provider);
             }
         }
         Command::Models => {
-            let models = match client.call(reqwest::Method::GET, "/models", None).await {
-                Ok(models) => models,
-                Err(error) => die(error),
-            };
+            let models = client
+                .call(reqwest::Method::GET, "/models", None)
+                .await
+                .unwrap_or_else(|error| die(error));
+            if as_json {
+                print_json(&models);
+                return;
+            }
             for model in models.as_array().cloned().unwrap_or_default() {
                 let star = if model["default"].as_bool().unwrap_or(false) {
                     "*"

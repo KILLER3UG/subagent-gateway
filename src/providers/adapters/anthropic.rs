@@ -41,11 +41,14 @@ fn to_wire(messages: &[Message]) -> (Option<String>, Vec<Value>) {
                 content,
                 tool_calls,
             } => {
-                if !content.is_empty() {
+                if !content.is_empty() || tool_calls.is_empty() {
                     push_block(
                         &mut wire,
                         "assistant",
-                        json!({ "type": "text", "text": content }),
+                        json!({
+                            "type": "text",
+                            "text": if content.is_empty() { " " } else { content.as_str() }
+                        }),
                     );
                 }
                 for call in tool_calls {

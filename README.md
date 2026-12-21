@@ -61,7 +61,7 @@ LM Studio · OpenAI · Anthropic · Gemini · OpenRouter · any CLI agent
 
 ## Quickstart
 
-Requirements: Rust (MSVC toolchain), Node + pnpm.
+Requirements: Rust, Node + pnpm.
 
 ```bash
 # 1. build the backend
@@ -89,7 +89,61 @@ The response shows what was detected (`detected_protocol`, `models`). Now delega
 target/release/subagent run --workspace C:/Dev/my-repo "find why the tests fail and fix it"
 ```
 
-Or use the CLI on your PATH (`cargo install --path .` installs `subagent`).
+Or use the CLI on your PATH (`cargo install --path .` installs both `subagent` and `subagent-gateway`).
+
+## Controlling everything via CLI or MCP
+
+Every gateway capability — adding/updating providers with keys and base URLs, fetching models,
+setting default models, running/continuing/cancelling jobs, and reviewing work — is available
+from both the `subagent` CLI (with `--json` for scripts) and the built-in stdio MCP server
+(`subagent mcp`).
+
+### Provider & model management from the CLI
+
+```bash
+# Add or update a provider (auto-detects wire protocol + fetches models)
+subagent provider add openai --base-url https://api.openai.com/v1 --api-key-env OPENAI_API_KEY
+subagent provider add lmstudio --base-url http://localhost:1234/v1
+# Pass a key directly (or via --api-key-stdin to keep it out of shell history)
+subagent provider add my-proxy --base-url https://proxy.example/v1 --api-key "sk-..."
+
+# Re-probe protocol and fetch/refresh models from /models
+subagent provider fetch-models openai --replace
+
+# Pin a provider's default model
+subagent provider set-model openai gpt-4o
+
+# Inspect or remove a provider
+subagent provider show openai
+subagent provider remove my-proxy
+```
+
+### Native MCP server (`subagent mcp`)
+
+Point any MCP-capable harness (Claude Code, Codex, Gemini CLI, Cursor, Antigravity) at
+`subagent mcp`:
+
+```json
+{
+  "mcpServers": {
+    "subagent-gateway": {
+      "command": "subagent",
+      "args": ["mcp"],
+      "env": {
+        "SUBAGENT_URL": "http://127.0.0.1:8077",
+        "SUBAGENT_TOKEN": ""
+      }
+    }
+  }
+}
+```
+
+Exposed MCP tools:
+- **Gateway:** `gateway_health`
+- **Providers & models:** `list_providers`, `get_provider`, `upsert_provider`, `detect_provider`,
+  `set_provider_model`, `delete_provider`, `list_models`
+- **Jobs:** `run_subagent`, `list_jobs`, `get_job`, `wait_job`, `continue_job`, `cancel_job`
+- **Reviews:** `list_reviews`, `get_review`, `accept_review`, `reject_review`
 
 ## Registering providers
 
@@ -151,6 +205,31 @@ tools - the CLI brings its own.
 ## CLI
 
 ```
+Global flags:
+  --url <URL>                       gateway URL (env: SUBAGENT_URL, default http://127.0.0.1:8077)
+  --token <TOKEN>                   bearer token (env: SUBAGENT_TOKEN or GATEWAY_TOKEN)
+  --json                            machine-readable JSON output on stdout
+
+subagent health                    check gateway liveness
+subagent mcp                       run stdio MCP server exposing all gateway controls
+
+subagent provider list             registered providers (alias: `subagent providers`)
+subagent provider show <NAME>      details for one provider
+subagent provider add <NAME>       create/update provider (auto-detects protocol & fetches models)
+  --base-url <URL>                  provider base URL
+  --api-key <KEY> | --api-key-env <VAR> | --api-key-stdin
+  --protocol <PROTO>                auto | openai_chat | openai_responses | anthropic | gemini | cli
+  --model <ID>                      default model
+  --models <CSV>                    explicit comma-separated models
+  --timeout <SECS>                  per-reply timeout
+  --max-tokens <N>                  max output tokens (Anthropic)
+  --command-arg <ARG>               repeatable CLI command args (for --protocol cli)
+subagent provider detect <NAME> [--replace]
+                                   re-probe protocol and fetch models (alias: `fetch-models`)
+subagent provider set-model <NAME> <MODEL> [--models <CSV>]
+                                   set default model for a provider
+subagent provider remove <NAME>    delete a provider (alias: `delete`)
+
 subagent run [OPTIONS] <TASK>      start a subagent and wait for its answer
   --task-file <PATH>                read the task from a file ("-" = stdin) instead
   --workspace <DIR>                 folder the subagent's tools operate in
@@ -165,11 +244,14 @@ subagent run [OPTIONS] <TASK>      start a subagent and wait for its answer
   --detach                          print the job id and return
   --follow                          print live events while waiting
 
-subagent list [--status STATUS]    recent jobs
+subagent list [--status STATUS] [--limit N]  recent jobs
 subagent show <ID> [--follow]      transcript + output
+subagent send <ID> <MESSAGE> [--wait] [--follow] [--timeout SECS]
+                                  continue a finished job with a follow-up message
 subagent wait <ID> [--follow] [--timeout SECS]
                                   wait for a job, then print its answer and review
                                   (exit 1 if it failed, 2 if --timeout passed first)
+subagent reviews [--state STATE]   list review queue
 subagent review <ID>               files changed, commands run and their results
 subagent accept <ID> --key <KEY> [--note TEXT]  accept the work
 subagent reject <ID> <NOTE> --key <KEY> [--retry [--detach]]
@@ -189,6 +271,24 @@ cleanly; diagnostics and the review report go to stderr, and failures exit 1.
 starts. No other command prints it again. It is given only to whoever started the job; a lost
 key cannot be recovered.
 
+## Built-in Agent Skill
+
+This repository ships a ready-to-use Agent Skill at
+[skills/subagent-gateway/SKILL.md](skills/subagent-gateway/SKILL.md) so any skill-aware harness
+(Claude Code, Codex, Gemini CLI, Cursor, Antigravity) knows how to configure providers, pick models,
+fan out parallel jobs without file collisions, guard review keys, and run the accept/reject loop.
+
+Install it globally for all your local harnesses:
+
+```bash
+# macOS / Linux
+mkdir -p ~/.agents/skills && ln -s "$(pwd)/skills/subagent-gateway" ~/.agents/skills/subagent-gateway
+
+# Windows (PowerShell)
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.agents\skills" | Out-Null
+Copy-Item -Recurse -Force ".\skills\subagent-gateway" "$env:USERPROFILE\.agents\skills\subagent-gateway"
+```
+
 ## Wiring other harnesses
 
 Any harness with a shell tool can call the CLI. For example, tell Claude Code:
@@ -204,8 +304,8 @@ For a long task, write it to a file and pass --task-file. If your shell tool has
 start with --detach and collect the result with `subagent wait <id> --timeout 300`.
 ```
 
-Codex CLI and Gemini CLI work the same way through their shell tools. A native MCP server
-for harnesses that prefer tools over shells is on the roadmap.
+Codex CLI and Gemini CLI work the same way through their shell tools, or connect directly via
+the built-in MCP server (`subagent mcp`).
 
 ## API
 
@@ -213,8 +313,8 @@ for harnesses that prefer tools over shells is on the roadmap.
 |---|---|---|
 | GET | `/health` | liveness |
 | GET/POST | `/providers` | list / upsert a provider (auto-detects protocol + models) |
-| DELETE | `/providers/{name}` | remove a provider |
-| POST | `/providers/{name}/detect` | re-run detection and discovery |
+| GET/PATCH/DELETE | `/providers/{name}` | inspect / update / remove a provider |
+| POST | `/providers/{name}/detect?replace=` | re-run detection and model discovery |
 | GET | `/models` | flat list of provider/models |
 | POST | `/jobs` | start a subagent `{task, workspace?, provider?, model?, system?, context?, tools?, max_turns?, timeout_s?, label?}`; the reply's `review_key` is needed to review it, and `warnings` lists other jobs in the same folder |
 | GET | `/jobs?status=&limit=` | list jobs |
@@ -243,18 +343,17 @@ Environment variables (or a `.env` file):
 | `SUBAGENT_PROVIDER_RETRIES` | `2` | extra attempts after a transient provider failure |
 | `SUBAGENT_RETRY_BACKOFF_MS` | `2000` | wait before the first retry; doubles each time (max 60s) |
 | `SUBAGENT_ALLOW_SHELL` | `0` | expose the `run_command` tool |
+| `SUBAGENT_ALLOW_CLI_PROVIDERS` | `1` | allow registering `protocol: "cli"` providers (`0` to disable) |
+| `SUBAGENT_ALLOW_PRIVATE_FETCH` | `0` | allow `web_fetch` to reach loopback/private IPs (`0` blocks SSRF) |
 | `SUBAGENT_SHELL_TIMEOUT` | `120` | seconds per command |
-| `GATEWAY_TOKEN` | unset | require `Authorization: Bearer …` on API calls |
+| `GATEWAY_TOKEN` | unset | require `Authorization: Bearer …` on API calls (also read by CLI & dashboard prompt) |
 
 ## Security notes
 
-- Binds to localhost by default; set `GATEWAY_TOKEN` before exposing it further.
-- The shell tool can run anything on your machine - it is off unless `SUBAGENT_ALLOW_SHELL=1`.
-- The review key stops a subagent from approving itself through the CLI or API. It is not full
-  isolation: a subagent with a shell (or a CLI agent) runs as your user, so it could still edit
-  the gateway's database directly.
-- File tools are sandboxed to the job's workspace, and API keys never leave the server
-  (responses omit them).
+- Binds to localhost by default, rejects non-local `Host` headers and cross-origin browser requests (DNS-rebinding / CSRF protection); set `GATEWAY_TOKEN` before exposing it further.
+- The shell tool can run anything on your machine - it is off unless `SUBAGENT_ALLOW_SHELL=1`, and strips `GATEWAY_TOKEN` and provider API-key env vars from child environments.
+- `web_fetch` blocks loopback, private, link-local, and cloud-metadata IPs by default (SSRF protection) and caps response downloads at 2 MB.
+- File tools are sandboxed to the job's workspace, refuse to write through symbolic links, and API keys never leave the server (responses omit them).
 - The file lock between jobs covers the gateway's file tools only. Commands (and CLI agents)
   can still write anything; the workspace warning and the review's attribution are the guard
   there.
@@ -267,7 +366,8 @@ value is now read as "use the gateway default". Set any other value to pin a pro
 ```
 src/
   main.rs                server entry
-  bin/subagent.rs        CLI client
+  bin/subagent.rs        CLI client + `subagent mcp` entry
+  mcp.rs                 native stdio MCP server + reusable HTTP client
   config.rs              env-driven settings
   dto.rs                 API request/response shapes
   messages.rs            canonical conversation format
@@ -283,6 +383,8 @@ src/
   store.rs               SQLite jobs/transcripts/events
   events.rs              SSE broadcast bus
   api/                   axum routes
+skills/
+  subagent-gateway/SKILL.md   built-in operator skill for external harnesses
 ui/                      React + TypeScript dashboard
 ui/src/components/ReviewView.tsx   review queue, report and verdict
 ui/src/components/DiffView.tsx     line diffs with old/new line numbers

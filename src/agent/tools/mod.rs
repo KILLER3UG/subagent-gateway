@@ -5,6 +5,7 @@ pub mod web;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -24,7 +25,10 @@ pub type ToolBox = BTreeMap<String, Arc<dyn Tool>>;
 pub struct ToolContext {
     pub workspace: PathBuf,
     pub allow_shell: bool,
+    pub allow_private_fetch: bool,
     pub shell_timeout_s: u64,
+    pub secret_env_vars: Vec<String>,
+    pub cancel: Option<Arc<AtomicBool>>,
     pub writes: WriteLog,
 }
 
@@ -52,10 +56,21 @@ impl WriteLog {
         }
     }
 
+    /// Canonicalize/normalize the claim key (case-insensitive on Windows).
+    fn claim_key(path: &Path) -> PathBuf {
+        let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if cfg!(windows) {
+            PathBuf::from(key.to_string_lossy().to_lowercase())
+        } else {
+            key
+        }
+    }
+
     /// Take `path` for this job, or say which job holds it.
     pub fn claim(&self, path: &Path, shown: &str) -> Result<(), String> {
-        let mut claims = self.claims.lock().unwrap();
-        match claims.get(path) {
+        let key = Self::claim_key(path);
+        let mut claims = self.claims.lock().unwrap_or_else(|e| e.into_inner());
+        match claims.get(&key) {
             Some(owner) if *owner != self.job_id => Err(format!(
                 "{shown} is being edited by another subagent (job {owner}) that is still \
                  running. Leave this file alone: work on other files, or finish and mention it \
@@ -63,7 +78,7 @@ impl WriteLog {
             )),
             Some(_) => Ok(()),
             None => {
-                claims.insert(path.to_path_buf(), self.job_id.clone());
+                claims.insert(key, self.job_id.clone());
                 Ok(())
             }
         }
@@ -73,20 +88,20 @@ impl WriteLog {
         if let Ok(hash) = crate::review::file_hash(path) {
             self.written
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(crate::review::relative_path(root, path), hash);
         }
     }
 
     pub fn written(&self) -> BTreeMap<String, u64> {
-        self.written.lock().unwrap().clone()
+        self.written.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Free every file this job claimed. Called when its run ends.
     pub fn release(&self) {
         self.claims
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .retain(|_, owner| *owner != self.job_id);
     }
 }
@@ -121,13 +136,20 @@ pub fn build_tools(ctx: &ToolContext) -> ToolBox {
         "search_files".into(),
         Arc::new(files::SearchFiles { sandbox: sandbox.clone() }),
     );
-    tools.insert("web_fetch".into(), Arc::new(web::WebFetch));
+    tools.insert(
+        "web_fetch".into(),
+        Arc::new(web::WebFetch {
+            allow_private: ctx.allow_private_fetch,
+        }),
+    );
     if ctx.allow_shell {
         tools.insert(
             "run_command".into(),
             Arc::new(shell::RunCommand {
                 sandbox,
                 timeout_s: ctx.shell_timeout_s,
+                secret_env_vars: ctx.secret_env_vars.clone(),
+                cancel: ctx.cancel.clone(),
             }),
         );
     }

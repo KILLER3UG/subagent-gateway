@@ -199,11 +199,11 @@ function RoundReport({ round, earlier }: { round: ReviewRound; earlier: Array<{ 
             {round.concerns.length + earlier.length === 1 ? "" : "s"} to check before accepting
           </h3>
           <ul>
-            {round.concerns.map((concern) => (
-              <li key={concern}>{concern}</li>
+            {round.concerns.map((concern, index) => (
+              <li key={`${index}:${concern}`}>{concern}</li>
             ))}
-            {earlier.map(({ round: from, concern }) => (
-              <li key={`${from}:${concern}`}>
+            {earlier.map(({ round: from, concern }, index) => (
+              <li key={`${from}:${index}:${concern}`}>
                 {concern} <span className="rv-from">still open from run {from}</span>
               </li>
             ))}

@@ -2,6 +2,7 @@
 name = "subagent-gateway"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Local control plane that lets AI agents run tasks on other models as subagents."
 
 [dependencies]

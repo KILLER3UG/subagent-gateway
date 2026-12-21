@@ -12,7 +12,7 @@ use tokio::process::Command;
 use crate::messages::{Message, ModelReply, ToolSpec};
 use crate::providers::Provider;
 
-use super::{truncate, ProtocolAdapter, ProviderError};
+use super::{safe_timeout, truncate, ProtocolAdapter, ProviderError};
 
 pub struct CliAgent;
 
@@ -64,6 +64,40 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
     None
 }
 
+/// Inspect an npm-generated `.cmd` shim on Windows and extract the JS entry
+/// point so we can invoke `node.exe` directly without `cmd.exe` shell parsing.
+fn resolve_npm_node_script(shim: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(shim).ok()?;
+    let dir = shim.parent()?;
+    for prefix in ["\"%dp0%\\", "\"%~dp0\\"] {
+        for (idx, _) in text.match_indices(prefix) {
+            let rest = &text[idx + prefix.len()..];
+            if let Some(end) = rest.find('"') {
+                let rel = &rest[..end];
+                let lower = rel.to_ascii_lowercase();
+                if lower.ends_with(".js") || lower.ends_with(".cjs") || lower.ends_with(".mjs") {
+                    let candidate = dir.join(rel);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_batch_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+}
+
+fn has_cmd_metachars(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\r' | '\n' | '&' | '|' | '<' | '>' | '^' | '%' | '!'))
+}
+
 #[async_trait]
 impl ProtocolAdapter for CliAgent {
     fn name(&self) -> &'static str {
@@ -88,48 +122,70 @@ impl ProtocolAdapter for CliAgent {
         let prompt = compose_prompt(messages);
         let program = command[0].as_str();
 
+        let mut via_cmd = false;
         let mut cmd = if cfg!(windows) && Path::new(program).extension().is_none() {
             match find_on_path(program) {
-                Some(found)
-                    if matches!(
-                        found.extension().and_then(|e| e.to_str()),
-                        Some("cmd") | Some("bat")
-                    ) =>
-                {
-                    // npm-style shims are .cmd files; cmd.exe is the only way to run them.
-                    let mut cmd = Command::new("cmd");
-                    cmd.arg("/C").arg(found);
-                    cmd
+                Some(found) if is_batch_ext(&found) => {
+                    if let Some(script) = resolve_npm_node_script(&found) {
+                        // Bypass cmd.exe completely: avoids BatBadBut injection and 8KB limit.
+                        let mut cmd = Command::new("node");
+                        cmd.arg(script);
+                        cmd
+                    } else {
+                        via_cmd = true;
+                        let mut cmd = Command::new("cmd");
+                        cmd.arg("/D").arg("/C").arg(found);
+                        cmd
+                    }
                 }
                 Some(found) => Command::new(found),
                 None => Command::new(program),
+            }
+        } else if cfg!(windows) && is_batch_ext(Path::new(program)) {
+            if let Some(script) = resolve_npm_node_script(Path::new(program)) {
+                let mut cmd = Command::new("node");
+                cmd.arg(script);
+                cmd
+            } else {
+                via_cmd = true;
+                let mut cmd = Command::new("cmd");
+                cmd.arg("/D").arg("/C").arg(program);
+                cmd
             }
         } else {
             Command::new(program)
         };
 
+        if via_cmd
+            && (has_cmd_metachars(&prompt) || command[1..].iter().any(|arg| has_cmd_metachars(arg)))
+        {
+            return Err(ProviderError::new(format!(
+                "refusing to pass prompt containing cmd.exe shell metacharacters or newlines to \
+                 batch shim `{program}`; configure the underlying executable directly"
+            )));
+        }
+
         cmd.args(&command[1..])
             .arg(&prompt)
             .current_dir(workspace)
+            .env_remove("GATEWAY_TOKEN")
+            .env_remove("SUBAGENT_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         let timeout_s = provider.timeout();
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs_f64(timeout_s.max(1.0)),
-            cmd.output(),
-        )
-        .await
-        .map_err(|_| {
-            ProviderError::new(format!(
-                "{program} did not finish within {timeout_s:.0}s (timed out). Raise it with \
-                 `subagent run --timeout <secs>`, the provider's timeout_s, or \
-                 SUBAGENT_PROVIDER_TIMEOUT"
-            ))
-        })?
-        .map_err(|error| ProviderError::new(format!("could not run {program}: {error}")))?;
+        let output = tokio::time::timeout(safe_timeout(timeout_s), cmd.output())
+            .await
+            .map_err(|_| {
+                ProviderError::new(format!(
+                    "{program} did not finish within {timeout_s:.0}s (timed out). Raise it with \
+                     `subagent run --timeout <secs>`, the provider's timeout_s, or \
+                     SUBAGENT_PROVIDER_TIMEOUT"
+                ))
+            })?
+            .map_err(|error| ProviderError::new(format!("could not run {program}: {error}")))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {

@@ -26,8 +26,14 @@ pub struct AppState {
 impl AppState {
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
         std::fs::create_dir_all(&settings.data_dir)?;
-        let registry = ProviderRegistry::load(settings.data_dir.join("providers.json"));
+        let registry = ProviderRegistry::load(settings.data_dir.join("providers.json"))?;
         let store = JobStore::open(&settings.data_dir.join("sessions.db"))?;
+        let recovered = store.recover_orphaned_jobs()?;
+        if recovered > 0 {
+            tracing::warn!(
+                "marked {recovered} orphaned running/queued job(s) as failed on startup"
+            );
+        }
         let semaphore = Arc::new(Semaphore::new(settings.max_parallel.max(1)));
         Ok(Self {
             settings: Arc::new(settings),

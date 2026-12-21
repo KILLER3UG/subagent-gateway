@@ -71,6 +71,15 @@ fn now() -> String {
     Utc::now().to_rfc3339()
 }
 
+fn normalize_cmp(path: &str) -> std::path::PathBuf {
+    let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
+    if cfg!(windows) {
+        std::path::PathBuf::from(stripped.to_lowercase())
+    } else {
+        std::path::PathBuf::from(stripped)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct JobRow {
     pub id: String,
@@ -123,6 +132,10 @@ pub struct JobStore {
 impl JobStore {
     pub fn open(path: &Path) -> AppResult<Self> {
         let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;",
+        )?;
         conn.execute_batch(SCHEMA)?;
         // Columns added after the first release; older databases lack them.
         let has_timeout: bool = conn.query_row(
@@ -136,6 +149,36 @@ impl JobStore {
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    /// Any job left `queued` or `running` when the gateway stopped will never
+    /// resume. Mark them failed so workspaces and review state are not wedged.
+    pub fn recover_orphaned_jobs(&self) -> AppResult<usize> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE jobs
+             SET status = 'failed',
+                 error = COALESCE(error, 'interrupted: gateway restarted while job was in progress'),
+                 finished_at = COALESCE(finished_at, ?1)
+             WHERE status IN ('queued', 'running')",
+            params![now()],
+        )?;
+        Ok(changed)
+    }
+
+    /// Atomically claim a finished job for continuation. Returns false when the
+    /// job is already queued or running (prevents duplicate concurrent runs).
+    pub fn try_mark_running(&self, id: &str) -> AppResult<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = conn.execute(
+            "UPDATE jobs
+             SET status = 'running',
+                 started_at = COALESCE(started_at, ?2),
+                 finished_at = NULL
+             WHERE id = ?1 AND status NOT IN ('queued', 'running')",
+            params![id, now()],
+        )?;
+        Ok(changed > 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,15 +372,23 @@ impl JobStore {
         Ok(changed > 0)
     }
 
-    /// Did any other job use this workspace at some point since `since`?
+    /// Did any other job use this workspace (or an overlapping parent/child
+    /// folder) at some point since `since`?
     pub fn workspace_shared(&self, job_id: &str, workspace: &str, since: &str) -> AppResult<bool> {
-        let conn = self.conn.lock().unwrap();
-        Ok(conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE id != ?1 AND workspace = ?2
-               AND (status = 'running' OR (started_at IS NOT NULL AND finished_at >= ?3)))",
-            params![job_id, workspace, since],
-            |row| row.get(0),
-        )?)
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT workspace FROM jobs WHERE id != ?1
+               AND (status = 'running' OR (started_at IS NOT NULL AND finished_at >= ?2))",
+        )?;
+        let mine = normalize_cmp(workspace);
+        let rows = stmt.query_map(params![job_id, since], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let other = normalize_cmp(&row?);
+            if mine.starts_with(&other) || other.starts_with(&mine) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Queued or running jobs: (id, workspace).

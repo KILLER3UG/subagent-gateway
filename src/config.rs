@@ -9,6 +9,8 @@ pub struct Settings {
     pub gateway_token: Option<String>,
     pub max_parallel: usize,
     pub allow_shell: bool,
+    pub allow_cli_providers: bool,
+    pub allow_private_fetch: bool,
     pub shell_timeout_s: u64,
     pub default_max_turns: u32,
     /// Seconds to wait for one model reply, unless the job or provider says otherwise.
@@ -37,6 +39,12 @@ impl Settings {
             gateway_token: env::var("GATEWAY_TOKEN").ok().filter(|value| !value.is_empty()),
             max_parallel: parsed("SUBAGENT_MAX_PARALLEL", 4),
             allow_shell: env::var("SUBAGENT_ALLOW_SHELL")
+                .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            allow_cli_providers: env::var("SUBAGENT_ALLOW_CLI_PROVIDERS")
+                .map(|value| !(value == "0" || value.eq_ignore_ascii_case("false")))
+                .unwrap_or(true),
+            allow_private_fetch: env::var("SUBAGENT_ALLOW_PRIVATE_FETCH")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
             shell_timeout_s: parsed("SUBAGENT_SHELL_TIMEOUT", 120),

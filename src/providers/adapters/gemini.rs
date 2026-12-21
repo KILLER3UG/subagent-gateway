@@ -1,11 +1,12 @@
 //! Google Gemini generateContent wire format.
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 use crate::messages::{Message, ModelReply, ToolCall, ToolSpec};
 use crate::providers::Provider;
 
-use super::{api_key, post_json, ProtocolAdapter, ProviderError};
+use super::{api_key, post_json, truncate, ProtocolAdapter, ProviderError};
 
 pub struct Gemini;
 
@@ -103,9 +104,27 @@ impl ProtocolAdapter for Gemini {
 
         let mut text = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
-        if let Some(parts) = data
-            .get("candidates")
-            .and_then(|candidates| candidates.get(0))
+        let Some(candidates) = data.get("candidates").and_then(Value::as_array) else {
+            let reason = data
+                .get("promptFeedback")
+                .and_then(|fb| fb.get("blockReason"))
+                .and_then(Value::as_str);
+            return Err(ProviderError::new(match reason {
+                Some(reason) => format!("Gemini blocked the prompt ({reason})"),
+                None => format!(
+                    "unexpected Gemini response (no candidates): {}",
+                    truncate(&data.to_string(), 500)
+                ),
+            }));
+        };
+        if candidates.is_empty() {
+            return Err(ProviderError::new(format!(
+                "Gemini returned zero candidates: {}",
+                truncate(&data.to_string(), 500)
+            )));
+        }
+        if let Some(parts) = candidates
+            .first()
             .and_then(|candidate| candidate.get("content"))
             .and_then(|content| content.get("parts"))
             .and_then(Value::as_array)
@@ -115,8 +134,8 @@ impl ProtocolAdapter for Gemini {
                     text.push_str(chunk);
                 }
                 if let Some(call) = part.get("functionCall") {
-                    // Gemini function calls carry no id; synthesize a stable one.
-                    let id = format!("call_{}", tool_calls.len() + 1);
+                    // Gemini function calls carry no id; synthesize a unique one across turns & restarts.
+                    let id = format!("call_{}", &Uuid::new_v4().simple().to_string()[..12]);
                     tool_calls.push(ToolCall {
                         id,
                         name: call

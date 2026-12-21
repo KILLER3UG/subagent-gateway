@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::messages::{Message, ModelReply, ToolCall, ToolSpec};
 use crate::providers::Provider;
 
-use super::{api_key, parse_arguments, post_json, ProtocolAdapter, ProviderError};
+use super::{api_key, parse_arguments, post_json, truncate, ProtocolAdapter, ProviderError};
 
 pub struct OpenAiResponses;
 
@@ -91,11 +91,24 @@ impl ProtocolAdapter for OpenAiResponses {
             headers.push(("Authorization", format!("Bearer {key}")));
         }
         let data = post_json(&url, &headers, &body, provider.timeout()).await?;
+        if data.get("status").and_then(Value::as_str) == Some("failed")
+            || data.get("error").is_some_and(|err| !err.is_null())
+        {
+            return Err(ProviderError::new(format!(
+                "Responses API returned an error: {}",
+                truncate(&data.to_string(), 500)
+            )));
+        }
+        let Some(output) = data.get("output").and_then(Value::as_array) else {
+            return Err(ProviderError::new(format!(
+                "unexpected Responses API payload (missing output): {}",
+                truncate(&data.to_string(), 500)
+            )));
+        };
 
         let mut text = String::new();
         let mut tool_calls = Vec::new();
-        if let Some(output) = data.get("output").and_then(Value::as_array) {
-            for item in output {
+        for item in output {
                 match item.get("type").and_then(Value::as_str) {
                     Some("message") => {
                         if let Some(parts) = item.get("content").and_then(Value::as_array) {
@@ -128,7 +141,6 @@ impl ProtocolAdapter for OpenAiResponses {
                     _ => {}
                 }
             }
-        }
         Ok(ModelReply {
             text,
             tool_calls,

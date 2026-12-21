@@ -12,5 +12,6 @@ pub mod mcp;
 pub mod messages;
 pub mod providers;
 pub mod review;
+pub mod skill;
 pub mod state;
 pub mod store;

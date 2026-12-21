@@ -219,6 +219,7 @@ Global flags:
 
 subagent health                    check gateway liveness
 subagent mcp                       run stdio MCP server exposing all gateway controls
+subagent install-skill [--all]     install/sync the built-in skill globally across harnesses
 
 subagent provider list             registered providers (alias: `subagent providers`)
 subagent provider show <NAME>      details for one provider
@@ -278,23 +279,28 @@ cleanly; diagnostics and the review report go to stderr, and failures exit 1.
 starts. No other command prints it again. It is given only to whoever started the job; a lost
 key cannot be recovered.
 
-## Built-in Agent Skill
+## Built-in Agent Skill (Auto-Installed Globally)
 
-This repository ships a ready-to-use Agent Skill at
+This repository embeds a ready-to-use Agent Skill at
 [skills/subagent-gateway/SKILL.md](skills/subagent-gateway/SKILL.md) so any skill-aware harness
-(Claude Code, Codex, Gemini CLI, Cursor, Antigravity) knows how to configure providers, pick models,
-fan out parallel jobs without file collisions, guard review keys, and run the accept/reject loop.
+(Claude Code, Codex, Gemini CLI, Antigravity, OpenCode, Cursor) knows how to configure providers,
+pick models, fan out parallel jobs without file collisions, guard review keys, and run the
+accept/reject loop.
 
-Install it globally for all your local harnesses:
+**Automatic setup:** Starting `subagent-gateway` automatically installs/syncs the skill into
+`~/.agents/skills/subagent-gateway` and links it into every detected harness on your computer
+(`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.config/opencode/skills`,
+`~/.cursor/skills`). Set `SUBAGENT_AUTO_INSTALL_SKILL=0` to disable this.
+
+You can also run it manually at any time:
 
 ```bash
-# macOS / Linux
-mkdir -p ~/.agents/skills && ln -s "$(pwd)/skills/subagent-gateway" ~/.agents/skills/subagent-gateway
-
-# Windows (PowerShell)
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.agents\skills" | Out-Null
-Copy-Item -Recurse -Force ".\skills\subagent-gateway" "$env:USERPROFILE\.agents\skills\subagent-gateway"
+subagent install-skill          # install/sync for every detected harness
+subagent install-skill --all    # create links for all supported harnesses
 ```
+
+Invoke it explicitly with `/subagent-gateway` (Claude Code, Antigravity, Gemini CLI) or
+`$subagent-gateway` (Codex) — or let your harness auto-trigger it.
 
 ## Wiring other harnesses
 

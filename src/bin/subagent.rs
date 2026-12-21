@@ -226,6 +226,12 @@ enum Command {
     Dashboard,
     /// Start a stdio MCP (Model Context Protocol) server exposing all gateway controls
     Mcp,
+    /// Install the built-in operator skill globally for Claude Code, Codex, Gemini/Antigravity, OpenCode, and Cursor
+    InstallSkill {
+        /// Create all harness skill folders even if the harness is not yet installed
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn die(message: impl std::fmt::Display) -> ! {
@@ -637,6 +643,29 @@ async fn main() {
         Command::Mcp => {
             if let Err(error) = serve_stdio(&url, token).await {
                 die(error);
+            }
+        }
+        Command::InstallSkill { all } => {
+            let paths = subagent_gateway::skill::install_global(all)
+                .unwrap_or_else(|error| die(format!("could not install skill: {error}")));
+            if as_json {
+                let strings: Vec<String> = paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                print_json(&json!({
+                    "skill": subagent_gateway::skill::SKILL_NAME,
+                    "installed": strings,
+                }));
+            } else {
+                println!(
+                    "installed global skill '{}' ({} locations):",
+                    subagent_gateway::skill::SKILL_NAME,
+                    paths.len()
+                );
+                for path in paths {
+                    println!("  {}", path.display());
+                }
             }
         }
         Command::Run {

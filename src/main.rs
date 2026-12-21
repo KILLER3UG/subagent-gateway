@@ -43,6 +43,21 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let settings = Settings::from_env();
+    // Auto-install/sync the built-in operator skill globally for all detected harnesses
+    // (Claude Code, Codex, Antigravity/Gemini, OpenCode, Cursor) unless disabled.
+    let auto_skill = std::env::var("SUBAGENT_AUTO_INSTALL_SKILL")
+        .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
+        .unwrap_or(true);
+    if auto_skill {
+        match subagent_gateway::skill::install_global(false) {
+            Ok(paths) => tracing::info!(
+                "global skill '{}' synced to {} harness location(s)",
+                subagent_gateway::skill::SKILL_NAME,
+                paths.len()
+            ),
+            Err(error) => tracing::warn!("could not auto-install global skill: {error}"),
+        }
+    }
     let bind = settings.bind.clone();
     let state = AppState::new(settings)?;
     let app = api::router(state.clone());

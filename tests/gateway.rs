@@ -1906,3 +1906,31 @@ async fn windows_npm_cmd_shim_runs_node_directly_without_cmd_injection() {
     assert_eq!(job.status, "done", "error: {:?}", job.error);
     assert_eq!(job.output.as_deref(), Some("NODE_OK:true"));
 }
+
+#[test]
+fn install_skill_populates_all_detected_harnesses() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    for harness in [".claude", ".codex", ".gemini/config", ".config/opencode", ".cursor"] {
+        std::fs::create_dir_all(home.join(harness)).unwrap();
+    }
+
+    let paths = subagent_gateway::skill::install_for_home(home, false).unwrap();
+    assert_eq!(paths.len(), 6, "expected .agents + 5 harnesses, got: {paths:?}");
+
+    for rel in [
+        ".agents/skills/subagent-gateway/SKILL.md",
+        ".claude/skills/subagent-gateway/SKILL.md",
+        ".codex/skills/subagent-gateway/SKILL.md",
+        ".gemini/config/skills/subagent-gateway/SKILL.md",
+        ".config/opencode/skills/subagent-gateway/SKILL.md",
+        ".cursor/skills/subagent-gateway/SKILL.md",
+    ] {
+        let file = home.join(rel);
+        assert!(file.is_file(), "missing skill file at {}", file.display());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            subagent_gateway::skill::SKILL_CONTENT
+        );
+    }
+}

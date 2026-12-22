@@ -67,4 +67,6 @@ test("previews drop the Markdown, and an outcome skips its headings", () => {
   assert.equal(flatText("- **a** `b`\n\n1. c"), "a b c");
   assert.equal(outcomeOf("## Cart totals\n\nI fixed **it**."), "I fixed it.");
   assert.equal(outcomeOf("# Only a title"), "Only a title");
+  assert.equal(flatText("Done.\n\n| File | Change |\n|---|:--:|\n| a.ts | new |\n\nBye"), "Done. File, Change; a.ts, new; Bye");
+  assert.equal(flatText("Run `ls | wc` now"), "Run ls | wc now");
 });

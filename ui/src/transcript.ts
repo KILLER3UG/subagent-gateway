@@ -116,6 +116,9 @@ export function senderName(from: string | null, first: boolean): string {
 /** Markdown as running text, for a preview of a line or two. */
 export function flatText(markdown: string): string {
   return markdown
+    // Tables: the rule under the header goes, and each row reads as a list.
+    .replace(/^[ \t]*\|[ \t:|-]+\|[ \t]*$/gm, "")
+    .replace(/^[ \t]*\|(.+)\|[ \t]*$/gm, (_, row: string) => `${row.split("|").map((cell) => cell.trim()).join(", ")};`)
     .replace(/^\s*(?:#{1,6}|[-*>]|\d+\.)\s+/gm, "")
     .replace(/\*\*|`+/g, "")
     .replace(/\s+/g, " ")

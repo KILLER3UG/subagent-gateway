@@ -1,96 +1,71 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { errorSummary, isActive, isWaiting, projectName, routeHash, stateOf, taskTitle, toolFailed, toolText } from "../board";
+import { eventSummary, formatDuration, formatTime } from "../format";
 import type { JobDetail } from "../types";
-import { eventSummary, formatTime } from "../format";
+import { ArrowUpIcon, ChevronRightIcon } from "./icons";
+import StateIcon, { StateText } from "./StateIcon";
 
 interface Props {
   detail: JobDetail;
-  onBack: () => void;
-  onCancel: (id: string) => void;
+  now: number;
+  onCancel: (id: string) => Promise<void>;
   onContinue: (id: string, message: string) => Promise<void>;
 }
 
 interface ToolRow {
   id: string;
   name: string;
-  args: string;
+  args: unknown;
   output?: string;
-}
-
-interface ToolGroup {
-  key: string;
-  rows: ToolRow[];
 }
 
 type Entry =
   | { kind: "message"; message: Record<string, unknown>; index: number }
-  | { kind: "tools"; group: ToolGroup };
+  | { kind: "tools"; key: string; rows: ToolRow[] };
 
-function compact(value: unknown, max = 70): string {
-  const text = typeof value === "string" ? value : JSON.stringify(value ?? {});
-  if (!text) return "";
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-}
+/** Long groups show their latest steps first; the rest are one click away. */
+const STEPS_SHOWN = 6;
+/** Tasks are often whole prompts: past this many characters they fold. */
+const LONG_MESSAGE = 600;
 
-/** Single-argument calls read better as just the value: `list_dir src`. */
-function formatArgs(value: unknown): string {
-  if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>);
-    if (entries.length === 1 && typeof entries[0][1] === "string") {
-      return entries[0][1] as string;
-    }
-  }
-  return compact(value);
-}
-
-/** Fold assistant tool calls and their tool results into collapsible groups. */
+/** Fold tool calls and their results into the run of steps they belong to. */
 function groupTools(messages: Array<Record<string, unknown>>): Entry[] {
   const entries: Entry[] = [];
   const pendingByCallId = new Map<string, ToolRow[]>();
+  const addRow = (row: ToolRow) => {
+    const last = entries[entries.length - 1];
+    if (last?.kind === "tools") last.rows.push(row);
+    else entries.push({ kind: "tools", key: row.id, rows: [row] });
+  };
 
   messages.forEach((message, index) => {
     const role = String(message.role);
     if (role === "assistant") {
       const content = typeof message.content === "string" ? message.content.trim() : "";
+      if (content) entries.push({ kind: "message", message, index });
       const calls = Array.isArray(message.tool_calls)
         ? (message.tool_calls as Array<Record<string, unknown>>)
         : [];
-      if (content) entries.push({ kind: "message", message, index });
-      if (calls.length) {
-        const group: ToolGroup = { key: `g${index}`, rows: [] };
-        calls.forEach((call, callIndex) => {
-          const callId = String(call.id ?? `call_${index}_${callIndex}`);
-          const row: ToolRow = {
-            id: `${callId}_${index}_${callIndex}`,
-            name: String(call.name ?? "tool"),
-            args: formatArgs(call.arguments),
-          };
-          const queue = pendingByCallId.get(callId) ?? [];
-          queue.push(row);
-          pendingByCallId.set(callId, queue);
-          group.rows.push(row);
-        });
-        entries.push({ kind: "tools", group });
-      }
+      calls.forEach((call, callIndex) => {
+        const callId = String(call.id ?? `call_${index}_${callIndex}`);
+        const row: ToolRow = {
+          id: `${callId}_${index}_${callIndex}`,
+          name: String(call.name ?? "tool"),
+          args: call.arguments,
+        };
+        pendingByCallId.set(callId, [...(pendingByCallId.get(callId) ?? []), row]);
+        addRow(row);
+      });
       return;
     }
     if (role === "tool") {
       const callId = String(message.tool_call_id ?? "");
       const output = typeof message.content === "string" ? message.content : JSON.stringify(message);
-      const queue = pendingByCallId.get(callId);
-      const row = queue?.shift();
-      if (row) {
-        row.output = output;
-      } else {
-        entries.push({
-          kind: "tools",
-          group: {
-            key: `t${index}`,
-            rows: [{ id: `${callId || "t"}_${index}`, name: String(message.name ?? "tool"), args: "", output }],
-          },
-        });
-      }
+      const row = pendingByCallId.get(callId)?.shift();
+      if (row) row.output = output;
+      else addRow({ id: `${callId || "t"}_${index}`, name: String(message.name ?? "tool"), args: null, output });
       return;
     }
     entries.push({ kind: "message", message, index });
@@ -98,72 +73,147 @@ function groupTools(messages: Array<Record<string, unknown>>): Entry[] {
   return entries;
 }
 
-function ToolGroupView({ group }: { group: ToolGroup }) {
+function ToolStep({ row, live }: { row: ToolRow; live: boolean }) {
   const [open, setOpen] = useState(false);
-  const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
-  const count = group.rows.length;
-  const summary =
-    count === 1
-      ? `${group.rows[0].name} ${group.rows[0].args}`.trim()
-      : `used ${count} tools`;
-
+  const waiting = row.output === undefined;
+  const failed = !waiting && toolFailed(row.output ?? "");
+  const { verb, target } = toolText(row.name, row.args, waiting && live);
   return (
-    <li className="msg-tools">
-      <div className="tool-group">
-        <button className="tool-summary" onClick={() => setOpen((value) => !value)}>
-          <span className={`chevron ${open ? "open" : ""}`}>›</span>
-          <span className="tool-summary-text">{summary}</span>
-        </button>
-        {open && (
-          <div className="tool-card">
-            {group.rows.map((row) => {
-              const expanded = !!openRows[row.id];
-              const failed = row.output?.startsWith("error:") ?? false;
-              return (
-                <div key={row.id} className={`tool-row ${failed ? "failed" : ""}`}>
-                  <button
-                    className="tool-row-head"
-                    onClick={() =>
-                      setOpenRows((previous) => ({ ...previous, [row.id]: !previous[row.id] }))
-                    }
-                    disabled={row.output === undefined}
-                  >
-                    {row.output === undefined ? (
-                      <span className="step-ring" />
-                    ) : failed ? (
-                      <span className="step-check err">✕</span>
-                    ) : (
-                      <span className="step-check">✓</span>
-                    )}
-                    <span className="tool-row-label">
-                      {row.name}
-                      {row.args ? ` ${row.args}` : ""}
-                    </span>
-                    <span className={`chevron ${expanded ? "open" : ""}`}>›</span>
-                  </button>
-                  {expanded && row.output !== undefined && (
-                    <pre className="tool-output">{row.output}</pre>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+    <li className={failed ? "step failed" : "step"}>
+      <button className="step-head" onClick={() => setOpen((value) => !value)} disabled={waiting} aria-expanded={open}>
+        <StateIcon state={waiting ? (live ? "working" : "cancelled") : failed ? "rejected" : "accepted"} />
+        <span className="step-text">
+          {verb} {target && <code>{target}</code>}
+        </span>
+        {failed && <span className="step-failed">failed</span>}
+        {!waiting && (
+          <span className={`chevron ${open ? "open" : ""}`}>
+            <ChevronRightIcon />
+          </span>
         )}
-      </div>
+      </button>
+      {open && !waiting && <pre className="step-output">{row.output?.trim() || "(no output)"}</pre>}
     </li>
   );
 }
 
-export default function JobChat({ detail, onBack, onCancel, onContinue }: Props) {
+function ToolSteps({ rows, live }: { rows: ToolRow[]; live: boolean }) {
+  const [all, setAll] = useState(false);
+  const hidden = all ? 0 : Math.max(0, rows.length - STEPS_SHOWN);
+  return (
+    <li className="msg-tools">
+      {hidden > 0 && (
+        <button className="st-link" onClick={() => setAll(true)}>
+          Show {hidden} earlier step{hidden === 1 ? "" : "s"}
+        </button>
+      )}
+      <ol className="steps">
+        {rows.slice(hidden).map((row) => (
+          <ToolStep key={row.id} row={row} live={live} />
+        ))}
+      </ol>
+    </li>
+  );
+}
+
+function UserMessage({ text }: { text: string }) {
+  const long = text.length > LONG_MESSAGE;
+  const [open, setOpen] = useState(false);
+  return (
+    <li className="msg-user">
+      <div className={long && !open ? "bubble folded" : "bubble"}>{text}</div>
+      {long && (
+        <button className="st-link" onClick={() => setOpen((value) => !value)} aria-expanded={open}>
+          {open ? "Show less" : "Show the full message"}
+        </button>
+      )}
+    </li>
+  );
+}
+
+function StopButton({ onStop }: { onStop: () => Promise<void> }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!asking) return;
+    // Capture, so Escape closes the question before it can leave the page.
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setAsking(false);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [asking]);
+  if (!asking) {
+    return (
+      <button className="st-btn" onClick={() => setAsking(true)}>
+        Stop
+      </button>
+    );
+  }
+  return (
+    <span className="confirm" role="group" aria-label="Stop this subagent?">
+      Stop this subagent?
+      <button className="st-btn" autoFocus onClick={() => setAsking(false)} disabled={busy}>
+        Keep running
+      </button>
+      <button
+        className="st-btn st-btn-danger"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          await onStop();
+          setBusy(false);
+          setAsking(false);
+        }}
+      >
+        Stop
+      </button>
+    </span>
+  );
+}
+
+export default function JobChat({ detail, now, onCancel, onContinue }: Props) {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
-  const running = detail.status === "running" || detail.status === "queued";
+  const scroller = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const following = useRef(true);
+  const [away, setAway] = useState(false);
+  const running = isActive(detail);
+  const title = taskTitle(detail.task);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: "end" });
+  const toLatest = () => {
+    const el = scroller.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
+  // Follow new activity only while the reader is already at the end.
+  useLayoutEffect(() => {
+    if (following.current) toLatest();
   }, [detail.messages.length, detail.events.length]);
+
+  // Escape goes back to the board, but never at the cost of an unsent message.
+  const unsent = draft.trim() !== "";
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (event.target instanceof HTMLTextAreaElement) event.target.blur();
+      else if (!unsent) window.location.hash = routeHash({ view: "jobs" });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [unsent]);
+
+  // Grow with the text, up to the CSS max-height.
+  useLayoutEffect(() => {
+    const el = composer.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [draft]);
 
   const send = async () => {
     const text = draft.trim();
@@ -173,6 +223,7 @@ export default function JobChat({ detail, onBack, onCancel, onContinue }: Props)
     try {
       await onContinue(detail.id, text);
       setDraft("");
+      following.current = true;
     } catch (error) {
       setSendError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -180,128 +231,146 @@ export default function JobChat({ detail, onBack, onCancel, onContinue }: Props)
     }
   };
 
+  const entries = groupTools(detail.messages).filter(
+    // A one-line task is already the title.
+    (entry) => !(entry.kind === "message" && entry.index === 0 && String(entry.message.content ?? "").trim() === title),
+  );
+
   return (
     <section className="chat-view">
       <header className="chat-head">
-        <button className="back" onClick={onBack} title="Back to the grid">
-          ‹ back
-        </button>
-        <span className={`pill status-${detail.status}`}>
-          <span className="dot" />
-          {detail.status}
-        </span>
-        <span className="chat-title">{detail.label ?? detail.source ?? "subagent"}</span>
-        {running && (
-          <button className="danger" onClick={() => onCancel(detail.id)}>
-            cancel
-          </button>
-        )}
-        <span className="chat-model">
-          {detail.provider}/{detail.model}
-        </span>
-      </header>
-
-      <div className="chat-scroll">
-        <div className="chat-inner">
-          <div className="chat-meta">
-            <span className="mono">{detail.id}</span>
-            <span>·</span>
-            <span className="mono">{detail.workspace}</span>
-            <span>·</span>
-            <span>{formatTime(detail.created_at)}</span>
+        <div className="chat-inner chat-head-row">
+          <div className="chat-about">
+            <h2>{title}</h2>
+            <p>
+              <StateText state={stateOf(detail)} />
+              <span>
+                {detail.label ?? detail.source ?? "api"} in <b title={detail.workspace}>{projectName(detail.workspace)}</b> on{" "}
+                {detail.provider}/{detail.model}
+              </span>
+              <span title={formatTime(detail.created_at)}>
+                {isWaiting(detail)
+                  ? "waiting for a free slot"
+                  : `${running ? "running for" : "took"} ${formatDuration(detail, now)}`}
+              </span>
+            </p>
             {detail.skills && detail.skills.length > 0 && (
-              <>
-                <span>·</span>
-                <span className="skill-chips" aria-label="Skills">
-                  {detail.skills.map((skill) => (
-                    <span key={skill.name} className="skill-chip" title={`${skill.description} (${skill.source ?? "saved"})`}>
-                      {skill.name}
-                    </span>
-                  ))}
-                </span>
-              </>
+              <p>
+                Skills:{" "}
+                {detail.skills.map((skill) => (
+                  <span key={skill.name} className="st-tag" title={`${skill.description} (${skill.source ?? "saved"})`}>
+                    {skill.name}
+                  </span>
+                ))}
+              </p>
             )}
           </div>
+          {running ? (
+            <StopButton onStop={() => onCancel(detail.id)} />
+          ) : (
+            detail.review && (
+              <a
+                className={`st-btn ${detail.review === "pending" ? "st-btn-primary" : ""}`}
+                href={routeHash({ view: "reviews", id: detail.id })}
+              >
+                {detail.review === "pending" ? "Review changes" : "See changes"}
+              </a>
+            )
+          )}
+        </div>
+      </header>
 
-          {detail.error && <pre className="output error">{detail.error}</pre>}
-
+      <div
+        className="chat-scroll"
+        ref={scroller}
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          following.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          setAway(!following.current);
+        }}
+      >
+        <div className="chat-inner">
           <ol className="messages">
-            {groupTools(detail.messages).map((entry) => {
+            {entries.map((entry, position) => {
               if (entry.kind === "tools") {
-                return <ToolGroupView key={entry.group.key} group={entry.group} />;
+                return <ToolSteps key={entry.key} rows={entry.rows} live={running && position === entries.length - 1} />;
               }
-              const { message, index } = entry;
-              const role = String(message.role);
-              if (role === "user") {
-                return (
-                  <li key={index} className="msg msg-user">
-                    <div className="bubble">{String(message.content ?? "")}</div>
-                  </li>
-                );
-              }
+              const text = String(entry.message.content ?? "");
+              if (entry.message.role === "user") return <UserMessage key={entry.index} text={text} />;
               return (
-                <li key={index} className="msg msg-assistant">
-                  <span className="mrole">assistant</span>
-                  <div className="md">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                      {String(message.content ?? "")}
-                    </ReactMarkdown>
-                  </div>
+                <li key={entry.index} className="md">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
                 </li>
               );
             })}
           </ol>
 
-          <details className="events-fold">
-            <summary>
-              events <span className="count">{detail.events.length}</span>
-            </summary>
-            <ol className="events">
+          {detail.error && (
+            <div className="run-error" role="alert">
+              <p>{errorSummary(detail.error)}</p>
+              {errorSummary(detail.error) !== detail.error.trim() && (
+                <details>
+                  <summary>Full error</summary>
+                  <pre>{detail.error}</pre>
+                </details>
+              )}
+            </div>
+          )}
+
+          <details className="event-log">
+            <summary>Event log ({detail.events.length})</summary>
+            <ol>
               {detail.events.map((event) => (
                 <li key={event.seq}>
-                  <span className={`etype etype-${event.type}`}>{event.type}</span>
+                  <span>{event.type}</span>
                   <span>{eventSummary(event)}</span>
                 </li>
               ))}
             </ol>
+            <p>Job {detail.id}</p>
           </details>
-          <div ref={bottomRef} />
         </div>
       </div>
 
       <footer className="composer">
-        <div className="composer-pad">
-          <div className="chat-inner">
-            {sendError && (
-              <p className="composer-error" role="alert">
-                {sendError}
-              </p>
-            )}
-            <div className="composer-box">
-              <input
-                value={draft}
-                placeholder={running ? "subagent is working…" : "Send a follow-up to this subagent"}
-                onChange={(event) => setDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    void send();
-                  }
-                }}
-                disabled={running}
-              />
-              <button
-                className="send"
-                disabled={running || sending || !draft.trim()}
-                onClick={() => void send()}
-                title="Send"
-              >
-                ↑
-              </button>
-            </div>
+        <div className="chat-inner">
+          {away && (
+            <button className="st-btn jump" onClick={toLatest}>
+              Jump to latest
+            </button>
+          )}
+          {sendError && (
+            <p className="form-error" role="alert">
+              {sendError}
+            </p>
+          )}
+          <div className="composer-box">
+            <textarea
+              ref={composer}
+              rows={1}
+              value={draft}
+              aria-label="Follow-up message"
+              placeholder={running ? "You can send a follow-up when this run ends" : "Send a follow-up to this subagent"}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void send();
+                }
+              }}
+              disabled={running}
+            />
+            <button
+              className="send"
+              disabled={running || sending || !draft.trim()}
+              onClick={() => void send()}
+              title="Send"
+              aria-label="Send"
+            >
+              <ArrowUpIcon />
+            </button>
           </div>
         </div>
-        <div className="rainbow-rule" />
       </footer>
     </section>
   );

@@ -20,7 +20,7 @@ subagent  (CLI client)
         │  HTTP
         ▼
 subagent-gateway  ────────────────►  dashboard (React, SSE)
-  ├─ provider registry (JSON)          ─ live cards per subagent
+  ├─ provider registry (JSON)          ─ live board of subagents
   ├─ protocol adapters                 ─ status, tool calls, output
   │    openai chat · openai responses
   │    anthropic · gemini · cli
@@ -54,9 +54,10 @@ LM Studio · OpenAI · Anthropic · Gemini · OpenRouter · any CLI agent
   leftover scratch files (`.scratch_*`, `*.bak`, `tmp_*`...) are flagged.
 - **No two jobs on one file** - a running job owns the files it has written; another job's
   file tools are refused until its run ends, and jobs sharing a folder get a warning.
-- **Live dashboard** - every job streams over SSE; click a card for its transcript. The
-  Review view lists runs waiting for a verdict with their red flags, line diffs and
-  command results, and accepts or rejects them (with the review key).
+- **Live dashboard** - every job streams over SSE, grouped by what it needs from you (working,
+  needs review, finished), with search and a timeline of each running job's tool calls.
+  Click a job for its transcript. The Review view lists runs waiting for a verdict with their
+  red flags, line diffs and command results, and accepts or rejects them (with the review key).
 - **Parallelism** - up to `SUBAGENT_MAX_PARALLEL` subagents at once (default 4), the rest queue.
 
 ## Quickstart

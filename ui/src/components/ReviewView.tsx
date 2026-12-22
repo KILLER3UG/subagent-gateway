@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
-import { ago, firstLine, middlePath } from "../format";
+import { errorSummary, groupOf, projectName, routeHash, stateOf, taskTitle } from "../board";
+import { ago } from "../format";
 import type {
   ChangeSource,
   CommandRun,
@@ -11,15 +12,19 @@ import type {
   ReviewSummary,
 } from "../types";
 import DiffView, { diffStats } from "./DiffView";
+import { ChevronRightIcon } from "./icons";
+import StateIcon, { StateText } from "./StateIcon";
 
 interface Props {
+  /** The job in the URL, or null for the first one waiting. */
+  selected: string | null;
+  onSelect: (id: string) => void;
   summaries: ReviewSummary[];
   /** Jobs still working: shown so the queue says what is coming. */
   active: Job[];
   now: number;
   /** Bumped by the parent whenever a job or review event arrives. */
   version: number;
-  onOpenTranscript: (id: string) => void;
   onDecided: () => void;
 }
 
@@ -47,31 +52,31 @@ function QueueRow({
         onClick={onSelect}
         aria-current={selected ? "true" : undefined}
       >
-        <span className={`rv-qstate rv-state-${job.review}`} aria-hidden />
+        <StateIcon state={stateOf(job)} />
         <span className="rv-qbody">
-          <span className="rv-qtask">{firstLine(job.task, 120)}</span>
+          <span className="rv-qtask">{taskTitle(job.task)}</span>
           <span className="rv-qmeta">
-            <span>{job.label ?? job.source ?? "api"}</span>
+            <span>
+              {job.label ?? job.source ?? "api"} in {projectName(job.workspace)}
+            </span>
             <span className="rv-qtime">{ago(job.finished_at ?? job.created_at, now)}</span>
           </span>
-          <span className="rv-qchips">
+          <span className="rv-qfacts">
             {flags > 0 && (
-              <span className="rv-chip rv-chip-flag">
+              <span className="bad">
                 {flags} red flag{flags === 1 ? "" : "s"}
               </span>
             )}
-            {job.status === "failed" && <span className="rv-chip rv-chip-bad">run failed</span>}
-            <span className="rv-chip">
-              {summary.files} file{summary.files === 1 ? "" : "s"}
-            </span>
-            {summary.commands > 0 && (
-              <span className={`rv-chip ${summary.failing_commands ? "rv-chip-bad" : ""}`}>
-                {summary.failing_commands
-                  ? `${summary.failing_commands} of ${summary.commands} commands failed`
-                  : `${summary.commands} command${summary.commands === 1 ? "" : "s"} passed`}
+            {job.status === "failed" && <span className="bad">run failed</span>}
+            {summary.failing_commands > 0 && (
+              <span className="bad">
+                {summary.failing_commands} of {summary.commands} commands failed
               </span>
             )}
-            {summary.rounds > 1 && <span className="rv-chip">run {summary.round}</span>}
+            <span>
+              {summary.files} file{summary.files === 1 ? "" : "s"}
+            </span>
+            {summary.rounds > 1 && <span>run {summary.round}</span>}
           </span>
         </span>
       </button>
@@ -119,8 +124,8 @@ function FileRow({ file, stray, open, onToggle }: {
             <span className="rv-quiet">{file.no_diff ?? "no diff"}</span>
           )}
         </span>
-        <span className={`chevron ${open ? "open" : ""}`} aria-hidden>
-          ›
+        <span className={`chevron ${open ? "open" : ""}`}>
+          <ChevronRightIcon />
         </span>
       </button>
       {open &&
@@ -144,8 +149,8 @@ function CommandRow({ run }: { run: CommandRun }) {
         </span>
         <code className="rv-cmd-text">{run.command}</code>
         {run.cwd && <span className="rv-quiet">in {run.cwd}</span>}
-        <span className={`chevron ${open ? "open" : ""}`} aria-hidden>
-          ›
+        <span className={`chevron ${open ? "open" : ""}`}>
+          <ChevronRightIcon />
         </span>
       </button>
       {open && <pre className="rv-cmd-out">{run.output.trim() || "(no output)"}</pre>}
@@ -210,7 +215,7 @@ function RoundReport({ round, earlier }: { round: ReviewRound; earlier: Array<{ 
           </ul>
         </div>
       ) : (
-        <p className="rv-clear">No red flags in what the gateway saw. Still read the diffs.</p>
+        <p className="rv-clear">The gateway saw no red flags. Still read the changes.</p>
       )}
 
       <ul className="rv-facts">
@@ -238,7 +243,7 @@ function RoundReport({ round, earlier }: { round: ReviewRound; earlier: Array<{ 
           <>
             {report.files.length > 1 && (
               <button
-                className="rv-link"
+                className="st-link"
                 onClick={() =>
                   setOpenFiles(Object.fromEntries(report.files.map((file) => [file.path, !allOpen])))
                 }
@@ -321,7 +326,7 @@ function VerdictDock({ jobId, onDecided }: { jobId: string; onDecided: (message:
         decision === "accept"
           ? "Accepted."
           : retry
-            ? "Rejected and sent back. The subagent is working on another attempt."
+            ? "Sent back. The subagent is working on another attempt."
             : "Rejected.",
       );
     } catch (failure) {
@@ -333,51 +338,59 @@ function VerdictDock({ jobId, onDecided }: { jobId: string; onDecided: (message:
 
   const noKey = key.trim() === "";
   const noNote = note.trim() === "";
+  const hint = noKey
+    ? "Paste the review key to decide. It was given to whoever started this run."
+    : noNote
+      ? "Ready to accept. Add a note if you want to reject."
+      : "Your note is saved with the decision.";
   return (
     <form className="rv-dock" onSubmit={(event) => event.preventDefault()}>
-      <div className="rv-dock-fields">
-        <label className="rv-field rv-field-key">
-          <span>Review key</span>
-          <input
-            type="password"
-            autoComplete="off"
-            spellCheck={false}
-            value={key}
-            onChange={(event) => setKey(event.target.value)}
-            placeholder="printed by subagent run"
-          />
-        </label>
-        <label className="rv-field rv-field-note">
-          <span>Note {noNote ? "(needed to reject)" : ""}</span>
-          <textarea
-            rows={2}
-            value={note}
-            onChange={(event) => setNote(event.target.value)}
-            placeholder="What is wrong, or anything worth recording"
-          />
-        </label>
-      </div>
+      <label className="rv-field rv-field-note">
+        <span>Note</span>
+        <textarea
+          rows={1}
+          value={note}
+          onChange={(event) => setNote(event.target.value)}
+          placeholder="What should change?"
+        />
+      </label>
+      <label className="rv-field rv-field-key">
+        <span>Review key</span>
+        <input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          value={key}
+          onChange={(event) => setKey(event.target.value)}
+          aria-describedby="rv-hint"
+        />
+      </label>
       <div className="rv-dock-actions">
-        {error && (
-          <p className="rv-dock-error" role="alert">
-            {error}
-          </p>
-        )}
-        <button className="rv-btn rv-btn-reject" disabled={busy || noKey || noNote} onClick={() => void decide("reject")}>
+        <button type="button" className="st-btn" disabled={busy || noKey || noNote} onClick={() => void decide("reject")}>
           Reject
         </button>
         <button
-          className="rv-btn rv-btn-retry"
+          type="button"
+          className="st-btn"
           disabled={busy || noKey || noNote}
           onClick={() => void decide("reject", true)}
-          title="Reject, and send the note back to the subagent as its next task"
+          title="Reject, and give the note to the subagent as its next task"
         >
-          Reject and send back
+          Send back
         </button>
-        <button className="rv-btn rv-btn-accept" disabled={busy || noKey} onClick={() => void decide("accept")}>
+        <button type="button" className="st-btn rv-accept" disabled={busy || noKey} onClick={() => void decide("accept")}>
           Accept
         </button>
       </div>
+      {error ? (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      ) : (
+        <p className="rv-hint" id="rv-hint">
+          {hint}
+        </p>
+      )}
     </form>
   );
 }
@@ -386,14 +399,13 @@ function VerdictDock({ jobId, onDecided }: { jobId: string; onDecided: (message:
 // View
 // ---------------------------------------------------------------------------
 
-export default function ReviewView({ summaries, active, now, version, onOpenTranscript, onDecided }: Props) {
+export default function ReviewView({ selected, onSelect, summaries, active, now, version, onDecided }: Props) {
   const pending = useMemo(
-    () => summaries.filter((item) => item.job.review === "pending" && !["running", "queued"].includes(item.job.status)),
+    () => summaries.filter((item) => groupOf(item.job) === "review"),
     [summaries],
   );
   const decided = useMemo(() => summaries.filter((item) => item.job.review !== "pending").slice(0, 12), [summaries]);
 
-  const [selected, setSelected] = useState<string | null>(null);
   const [review, setReview] = useState<JobReview | null>(null);
   const [roundIndex, setRoundIndex] = useState<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -439,7 +451,7 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
   const rounds = review?.job_id === current ? review.rounds : [];
   const shown = rounds[roundIndex ?? rounds.length - 1];
   const latest = shown && shown === rounds[rounds.length - 1];
-  const running = job ? ["running", "queued"].includes(job.status) : false;
+  const running = job ? groupOf(job) === "working" : false;
   const canDecide = latest && shown.state === "pending" && !running;
 
   return (
@@ -447,10 +459,10 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
       <aside className="rv-queue" aria-label="Review queue">
         <div className="rv-queue-scroll">
           <h2 className="rv-qtitle">
-            Waiting for your review <span className="rv-count">{pending.length}</span>
+            Needs review <span className="rv-count">{pending.length}</span>
           </h2>
           {pending.length === 0 ? (
-            <p className="rv-qempty">Nothing to review. Finished subagent runs appear here until you accept or reject them.</p>
+            <p className="rv-qempty">Nothing is waiting. Finished runs stay here until someone accepts or rejects them.</p>
           ) : (
             <ul className="rv-qlist">
               {pending.map((summary) => (
@@ -459,7 +471,7 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
                   summary={summary}
                   selected={summary.job.id === current}
                   now={now}
-                  onSelect={() => setSelected(summary.job.id)}
+                  onSelect={() => onSelect(summary.job.id)}
                 />
               ))}
             </ul>
@@ -468,13 +480,13 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
           {active.length > 0 && (
             <>
               <h2 className="rv-qtitle rv-qtitle-sub">
-                Still working <span className="rv-count">{active.length}</span>
+                Working <span className="rv-count">{active.length}</span>
               </h2>
               <ul className="rv-qlist rv-qlist-quiet">
                 {active.map((item) => (
                   <li key={item.id} className="rv-qactive">
-                    <span className={`rv-qstate rv-state-${item.status}`} aria-hidden />
-                    <span className="rv-qtask">{firstLine(item.task, 80)}</span>
+                    <StateIcon state={stateOf(item)} />
+                    <span className="rv-qtask">{taskTitle(item.task)}</span>
                   </li>
                 ))}
               </ul>
@@ -491,7 +503,7 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
                     summary={summary}
                     selected={summary.job.id === current}
                     now={now}
-                    onSelect={() => setSelected(summary.job.id)}
+                    onSelect={() => onSelect(summary.job.id)}
                   />
                 ))}
               </ul>
@@ -503,7 +515,7 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
       <section className="rv-report" aria-label="Report">
         {!job || !current ? (
           <div className="rv-blank">
-            <h2>All caught up</h2>
+            <h2>Nothing to review</h2>
             <p>When a subagent finishes, its changed files, commands and red flags show up here for you to check.</p>
           </div>
         ) : (
@@ -512,38 +524,32 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
               <div className="rv-report-inner">
                 <header className="rv-head">
                   <div className="rv-head-row">
-                    <span className={`pill status-${job.status}`}>
-                      <span className="dot" />
-                      {job.status}
-                    </span>
-                    {job.review && (
-                      <span className={`rv-verdict rv-verdict-${job.review}`}>
-                        {job.review === "pending" ? "awaiting review" : job.review}
-                      </span>
-                    )}
-                    <button className="rv-link rv-head-link" onClick={() => onOpenTranscript(job.id)}>
+                    <StateText state={stateOf(job)} />
+                    <a className="st-link" href={routeHash({ view: "job", id: job.id })}>
                       Open transcript
-                    </button>
+                    </a>
                   </div>
-                  <h2 className="rv-task">{firstLine(job.task, 200)}</h2>
-                  {job.task.trim().includes("\n") && (
+                  <h2 className="rv-task">{taskTitle(job.task)}</h2>
+                  {job.task.trim() !== taskTitle(job.task) && (
                     <details className="rv-fulltask">
-                      <summary>Full task</summary>
+                      <summary>Read the full task</summary>
                       <pre>{job.task}</pre>
                     </details>
                   )}
                   <p className="rv-sub">
-                    {job.label ?? job.source ?? "api"} ran this on <b>{job.provider}/{job.model}</b> in{" "}
-                    <span className="rv-mono" title={job.workspace}>
-                      {middlePath(job.workspace, 60)}
-                    </span>
-                    , finished {ago(job.finished_at, now) || "not yet"}.
+                    {job.label ?? job.source ?? "api"} gave this to {job.provider}/{job.model} in{" "}
+                    <b title={job.workspace}>{projectName(job.workspace)}</b>.{" "}
+                    {running ? "It is still working." : `It finished ${ago(job.finished_at, now)}.`}
                   </p>
-                  {job.error && <pre className="rv-joberror">{job.error}</pre>}
+                  {job.error && (
+                    <p className="run-error" title={job.error}>
+                      {errorSummary(job.error)}
+                    </p>
+                  )}
                 </header>
 
                 {notice && <p className="rv-notice" role="status">{notice}</p>}
-                {loadError && <p className="rv-dock-error">Could not load the report: {loadError}</p>}
+                {loadError && <p className="form-error" role="alert">Could not load the report: {loadError}</p>}
 
                 {rounds.length > 1 && (
                   <nav className="rv-rounds" aria-label="Runs of this job">
@@ -579,7 +585,7 @@ export default function ReviewView({ summaries, active, now, version, onOpenTran
                 jobId={job.id}
                 onDecided={(message) => {
                   // Stay on this job so the confirmation stays in view.
-                  setSelected(job.id);
+                  onSelect(job.id);
                   setNotice(message);
                   onDecided();
                 }}

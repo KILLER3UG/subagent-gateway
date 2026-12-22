@@ -28,7 +28,7 @@ export function SettingsNav({
   version: string;
 }) {
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" id="sidebar">
       <button className="st-back" onClick={onBack}>
         <ChevronLeftIcon /> Back to app
       </button>

@@ -109,3 +109,29 @@ export const SearchIcon = () => (
     <path d="m10.5 10.5 3 3" />
   </Icon>
 );
+export const SidebarIcon = () => (
+  <Icon>
+    <rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2" />
+    <path d="M6 2.8v10.4" />
+  </Icon>
+);
+export const ListIcon = () => (
+  <Icon>
+    <path d="M2.5 4h2M7 4h6.5M2.5 8h2M7 8h6.5M2.5 12h2M7 12h6.5" />
+  </Icon>
+);
+export const ReviewIcon = () => (
+  <Icon>
+    <path d="M13.5 8.5v3.7a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V3.8a1.3 1.3 0 0 1 1.3-1.3h6.4M5.5 7.5l2.3 2.3 5.7-6.3" />
+  </Icon>
+);
+export const ChevronRightIcon = () => (
+  <Icon>
+    <path d="m6 3.5 4.5 4.5L6 12.5" />
+  </Icon>
+);
+export const ArrowUpIcon = () => (
+  <Icon>
+    <path d="M8 13V3M3.8 7.2 8 3l4.2 4.2" />
+  </Icon>
+);

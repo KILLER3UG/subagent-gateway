@@ -36,7 +36,7 @@ const APP_ID: &str = "SubagentGateway.Dashboard";
 /// Tags the WM_COPYDATA a second launch sends ("SGAP").
 const COPYDATA_ROUTE: usize = 0x5347_4150;
 /// The dashboard's own background, so the window never flashes white.
-const BACKGROUND: (u8, u8, u8, u8) = (10, 10, 11, 255);
+const BACKGROUND: (u8, u8, u8, u8) = (18, 23, 28, 255);
 /// Right-click shows a menu only where it helps (fields, selected text); the
 /// browser's Back/Reload/Inspect menu elsewhere would give the page away.
 const CONTEXT_MENU_SCRIPT: &str = r#"document.addEventListener("contextmenu", (event) => {
@@ -458,7 +458,7 @@ fn waiting_page(origin: &str) -> String {
         .replace('>', "&gt;");
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8"><title>{TITLE}</title><style>
-html,body{{height:100%;margin:0;background:#0a0a0b;color:#e4e4e7;font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;user-select:none;cursor:default}}
+html,body{{height:100%;margin:0;background:#12171c;color:#e8edf1;font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;user-select:none;cursor:default}}
 main{{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center}}
 h1{{font-size:15px;font-weight:600;margin:6px 0 0}}
 p{{margin:0;color:#8b8b94;max-width:380px}}

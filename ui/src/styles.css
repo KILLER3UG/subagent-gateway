@@ -1,45 +1,46 @@
 /* Tokens: every colour, radius and typeface in the app. Each pair is light, then
    dark; the system decides which. Blue is working and yours to press, amber is
-   a caution, green passed, red failed. Nothing else on the page is coloured. */
+   a caution, green passed, red failed. Everything else is a neutral grey, and
+   thin lines (not fills) set the parts of the window apart. */
 :root {
   color-scheme: light dark;
 
   /* Surfaces, from the frame inwards. The app window paints --bg before the
      page loads (subagent-app). */
-  --frame: light-dark(#eceff4, #1d2027);
-  --pane: light-dark(#f6f8fb, #23272f);
-  --bg: light-dark(#ffffff, #2a2e37);
-  --sunk: light-dark(#f3f5f9, #22262e);
-  --raise: light-dark(#f3f5f9, #333843);
-  --raise-2: light-dark(#e3e8f0, #3e4450);
-  --pick: light-dark(#dde7ff, #33446e);
-  --line: light-dark(#e1e6ee, #393e49);
-  --line-strong: light-dark(#bcc5d3, #596172);
-  --shade: light-dark(rgb(26 32 48 / 0.35), rgb(0 0 0 / 0.55));
-  --shadow: 0 16px 48px light-dark(rgb(26 32 48 / 0.18), rgb(0 0 0 / 0.45));
+  --frame: light-dark(#f3f3f3, #0d0d0d);
+  --pane: light-dark(#f7f7f7, #0d0d0d);
+  --bg: light-dark(#ffffff, #121212);
+  --sunk: light-dark(#f7f7f7, #0d0d0d);
+  --raise: light-dark(#f5f5f5, #1b1b1b);
+  --raise-2: light-dark(#e8e8e8, #2a2a2a);
+  --pick: light-dark(#e6e6e6, #262626);
+  --line: light-dark(#e2e2e2, #2f2f2f);
+  --line-strong: light-dark(#bdbdbd, #4d4d4d);
+  --shade: light-dark(rgb(0 0 0 / 0.35), rgb(0 0 0 / 0.65));
+  --shadow: 0 16px 48px light-dark(rgb(0 0 0 / 0.16), rgb(0 0 0 / 0.6));
 
-  --text: light-dark(#1a2030, #eef0f5);
-  --text-2: light-dark(#465068, #c3c9d6);
-  --muted: light-dark(#5c667c, #a2abbc);
+  --text: light-dark(#1a1a1a, #e6e6e6);
+  --text-2: light-dark(#444444, #c4c4c4);
+  --muted: light-dark(#636363, #9a9a9a);
 
-  --brand: #2f6bf0;
-  --brand-hover: #2459cf;
+  --brand: #0f6fde;
+  --brand-hover: #0b5fc2;
   --on-brand: #ffffff;
-  --working: light-dark(#2459cf, #8fb1ff);
-  --focus: light-dark(#2459cf, #8fb1ff);
+  --working: light-dark(#0b62cc, #58a8ff);
+  --focus: light-dark(#0b62cc, #58a8ff);
   --wait: light-dark(#8d5800, #f0bd6a);
-  --wait-line: light-dark(#e8cd97, #61502f);
-  --good: light-dark(#1b7549, #83cda5);
-  --good-bg: light-dark(#e4f5ec, #243a33);
-  --good-line: light-dark(#b5dcc7, #37584b);
-  --bad: light-dark(#b4372f, #f79d93);
-  --bad-bg: light-dark(#fcebe9, #40292d);
-  --bad-line: light-dark(#efc4bf, #694047);
+  --wait-line: light-dark(#e8cd97, #57482b);
+  --good: light-dark(#1b7549, #6fcf97);
+  --good-bg: light-dark(#e6f5ec, #14261c);
+  --good-line: light-dark(#b5dcc7, #285039);
+  --bad: light-dark(#b9302a, #ff7364);
+  --bad-bg: light-dark(#fdecea, #2e1615);
+  --bad-line: light-dark(#efc4bf, #6e2320);
 
   /* Code colours, close to the ones above so code sits in the page. */
   --code-word: light-dark(#7a3bb5, #c9a6ff);
-  --code-text: light-dark(#1b7549, #83cda5);
-  --code-name: light-dark(#2459cf, #8fb1ff);
+  --code-text: light-dark(#1b7549, #6fcf97);
+  --code-name: light-dark(#0b62cc, #58a8ff);
   --code-num: light-dark(#a14a00, #f0b07a);
 
   --r-s: 6px;
@@ -124,7 +125,7 @@ b {
 .content {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 28px 48px;
+  padding: 24px 28px 48px;
   scrollbar-gutter: stable;
 }
 .rail {
@@ -136,6 +137,7 @@ b {
   gap: 6px;
   padding: 14px 0 12px;
   background: var(--frame);
+  border-right: 1px solid var(--line);
 }
 .brand-mark {
   display: grid;
@@ -198,6 +200,7 @@ b {
   flex-direction: column;
   padding: 14px 10px;
   background: var(--pane);
+  border-right: 1px solid var(--line);
 }
 .sidebar-closed .sidebar {
   display: none;
@@ -255,6 +258,8 @@ b {
   gap: 8px;
   height: 52px;
   padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--frame);
 }
 .topbar-title {
   flex: 1;
@@ -439,9 +444,14 @@ b {
   text-overflow: ellipsis;
 }
 .talk-flags {
-  display: block;
+  display: inline-block;
+  margin-top: 4px;
+  padding: 0 8px;
+  border: 1px solid var(--bad-line);
+  border-radius: 99px;
+  background: var(--bad-bg);
   color: var(--bad);
-  font-size: 12.5px;
+  font-size: 12px;
 }
 .talk.active .talk-by {
   color: var(--text-2);
@@ -503,6 +513,7 @@ b {
   font-weight: 600;
 }
 .live {
+  border: 1px solid var(--line);
   display: flex;
   gap: 14px;
   padding: 16px 18px;
@@ -590,28 +601,67 @@ b {
   white-space: nowrap;
 }
 
-/* The trace: one line per live run, from its start to now. */
-.trace-line {
-  position: relative;
-  height: 6px;
-  margin-top: 12px;
-  overflow: hidden;
-  border-radius: 3px;
-  background: var(--line);
+/* At work: the mark ripples or sweeps, and light passes over the current step. */
+.pulse {
+  color: var(--working);
+  overflow: visible;
 }
-.trace-span {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  min-width: 3px;
-  border-radius: 2px;
-  background: var(--working);
+.live > .pulse {
+  margin: 0 -3px 0 -2px;
+}
+.pulse rect {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: ripple 1.9s ease-in-out infinite;
+}
+.pulse-tool rect {
+  animation: sweep 1.2s ease-in-out infinite;
+}
+@keyframes ripple {
+  0%,
+  70%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.68);
+  }
+  28% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes sweep {
+  0%,
+  60%,
+  100% {
+    opacity: 0.35;
+  }
+  25% {
+    opacity: 1;
+  }
+}
+.glint {
+  mask: linear-gradient(100deg, #000 35%, rgb(0 0 0 / 0.5) 50%, #000 65%) 0 0 / 300% 100%;
+  animation: glint 2.4s linear infinite;
+}
+@keyframes glint {
+  from {
+    mask-position: 100% 0;
+  }
+  to {
+    mask-position: 0 0;
+  }
+}
+.live-thought {
+  animation: arrive 0.4s ease-out;
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
 }
 .trace-failed {
-  background: var(--bad);
-}
-.trace-open {
-  background: repeating-linear-gradient(90deg, var(--working) 0 4px, transparent 4px 7px);
+  color: var(--bad);
 }
 .live-main .trace-step {
   display: flex;
@@ -685,7 +735,7 @@ pre,
 }
 .chat-head {
   flex: none;
-  padding: 0 28px 12px;
+  padding: 12px 28px;
 }
 .chat-head-row {
   display: flex;
@@ -741,6 +791,7 @@ pre,
   font-size: 12.5px;
 }
 .bubble {
+  border: 1px solid var(--line);
   max-width: 100%;
   padding: 12px 16px;
   border-radius: 4px var(--r-l) var(--r-l) var(--r-l);
@@ -963,7 +1014,7 @@ summary {
   gap: 8px;
   padding: 7px 7px 7px 16px;
   border: 1px solid var(--line-strong);
-  border-radius: var(--r-l);
+  border-radius: 18px;
   background: var(--raise);
 }
 .composer-box:focus-within {

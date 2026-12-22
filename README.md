@@ -58,7 +58,7 @@ LM Studio · OpenAI · Anthropic · Gemini · OpenRouter · any CLI agent
 - **No two jobs on one file** - a running job owns the files it has written; another job's
   file tools are refused until its run ends, and jobs sharing a folder get a warning.
 - **Live dashboard** - every job streams over SSE, grouped by who has it (working,
-  with the main agent, finished), with search and a timeline of each running job's tool calls.
+  with the main agent, finished), with search and what each running job is doing right now.
   Click a job to follow its thinking, tool calls and answers, and to change its goal while it runs.
   Results lists finished runs with their red flags, line diffs and command results. The main agent
   decides on them; with the review key you can too.
@@ -100,12 +100,13 @@ and `subagent-app`, the dashboard window; that one only works on Windows so far)
 ### Windows system tray launcher
 
 On Windows, run `wscript.exe scripts\start_subagent_gateway.vbs` to run `subagent-gateway`
-silently in the background with a tray icon. The icon shows the state at a glance (green idle,
-amber with a count while jobs run, gold when results are with the main agent, red when
-stopped); a notification appears when new results land. Its menu follows the Windows
-light/dark theme and has: status, Open dashboard, Results, Settings…, a Providers submenu
-(each provider's health and default model), Start/Stop/Restart, Copy MCP config, Open log,
-**Start with Windows**, and Quit. Stop only stops the gateway on the tray's own port.
+silently in the background with a tray icon. The diamond shows the state at a glance: outlined
+when idle, solid blue with a number while jobs run, a blue centre when results are with the main
+agent, a red slash when stopped. A notification appears when new results land. The icon and menu
+follow the Windows light/dark theme. The menu has the status, Open dashboard, Results and Settings,
+then **Providers** (each one's health and default model), **Connect agents** (Copy MCP config and
+the other ways) and **Gateway** (Start with Windows, Open log, Restart, Stop). Restart, Stop and
+Quit say how many running and waiting jobs they would end. Stop only stops the gateway on the tray's own port.
 
 The dashboard opens in its own app window (see below): clicking the icon, the menu rows and the
 notifications all go there. Without `subagent-app` installed the tray falls back to the browser.

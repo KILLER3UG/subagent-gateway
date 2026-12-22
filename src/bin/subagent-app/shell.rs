@@ -40,7 +40,7 @@ const COPYDATA_ROUTE: usize = 0x5347_4150;
 fn background(theme: Theme) -> (u8, u8, u8, u8) {
     match theme {
         Theme::Light => (255, 255, 255, 255),
-        _ => (42, 46, 55, 255),
+        _ => (18, 18, 18, 255),
     }
 }
 /// Right-click shows a menu only where it helps (fields, selected text); the
@@ -464,12 +464,12 @@ fn waiting_page(origin: &str) -> String {
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8"><title>{TITLE}</title><style>
 :root{{color-scheme:light dark}}
-html,body{{height:100%;margin:0;background:light-dark(#fff,#2a2e37);color:light-dark(#1a2030,#eef0f5);font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;user-select:none;cursor:default}}
+html,body{{height:100%;margin:0;background:light-dark(#fff,#121212);color:light-dark(#1a1a1a,#e6e6e6);font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;user-select:none;cursor:default}}
 main{{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center}}
 h1{{font-size:15px;font-weight:600;margin:6px 0 0}}
-p{{margin:0;color:light-dark(#5c667c,#a2abbc);max-width:380px}}
-code{{color:light-dark(#465068,#c3c9d6);font:12.5px "Cascadia Mono",Consolas,monospace}}
-svg{{color:light-dark(#2459cf,#8fb1ff);animation:pulse 1.8s ease-in-out infinite}}
+p{{margin:0;color:light-dark(#636363,#9a9a9a);max-width:380px}}
+code{{color:light-dark(#444,#c4c4c4);font:12.5px "Cascadia Mono",Consolas,monospace}}
+svg{{color:light-dark(#0b62cc,#58a8ff);animation:pulse 1.8s ease-in-out infinite}}
 @keyframes pulse{{50%{{opacity:.4}}}}
 </style></head><body><main>
 <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true"><path d="M20 4 36 20 20 36 4 20Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/><path d="M20 14 26 20 20 26 14 20Z" fill="currentColor"/></svg>

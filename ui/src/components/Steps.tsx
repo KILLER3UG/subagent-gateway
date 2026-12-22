@@ -5,6 +5,7 @@ import { commandOutput, editsOf, flatText, stepNote } from "../transcript";
 import type { DiffLine, Thought, ToolCall } from "../transcript";
 import { BookIcon, ChevronRightIcon, FileIcon, FolderIcon, GlobeIcon, PencilIcon, SearchIcon, TerminalIcon, ToolIcon } from "./icons";
 import Prose from "./Prose";
+import Pulse from "./Pulse";
 import StateIcon from "./StateIcon";
 
 /** Long runs show their latest steps first; the rest are one click away. */
@@ -125,7 +126,7 @@ function ToolStep({ step, live }: { step: ToolCall; live: boolean }) {
   const Icon = ICONS[step.name] ?? ToolIcon;
   return (
     <li className={`step ${failed ? "failed" : ""}`}>
-      <span className="step-icon">{waiting && live ? <StateIcon state="working" /> : <Icon />}</span>
+      <span className="step-icon">{waiting && live ? <Pulse busy="tool" size={18} /> : <Icon />}</span>
       <button className="step-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="step-text">
           {verb} {target && <code>{target}</code>}

@@ -77,17 +77,19 @@ public static class TrayNative {
 }
 
 public class TrayTheme {
-    public Color Back, Hover, Text, Muted, Border, Separator;
+    public bool Dark;
+    /// Mark: the neutral parts of the tray icon.
+    public Color Mark, Back, Hover, Text, Muted, Off, Border, Separator;
     public static TrayTheme Make(bool dark) {
-        var t = new TrayTheme();
+        var t = new TrayTheme { Dark = dark, Mark = dark ? Color.White : Color.FromArgb(32, 32, 32) };
         if (dark) {
-            t.Back = Color.FromArgb(35, 39, 47);   t.Hover = Color.FromArgb(62, 68, 80);
-            t.Text = Color.FromArgb(238, 240, 245); t.Muted = Color.FromArgb(162, 171, 188);
-            t.Border = Color.FromArgb(57, 62, 73);  t.Separator = Color.FromArgb(57, 62, 73);
+            t.Back = Color.FromArgb(18, 18, 18);   t.Hover = Color.FromArgb(42, 42, 42);
+            t.Text = Color.FromArgb(230, 230, 230); t.Muted = Color.FromArgb(154, 154, 154); t.Off = Color.FromArgb(105, 105, 105);
+            t.Border = Color.FromArgb(47, 47, 47);  t.Separator = Color.FromArgb(47, 47, 47);
         } else {
-            t.Back = Color.FromArgb(246, 248, 251); t.Hover = Color.FromArgb(227, 232, 240);
-            t.Text = Color.FromArgb(26, 32, 48);    t.Muted = Color.FromArgb(92, 102, 124);
-            t.Border = Color.FromArgb(225, 230, 238); t.Separator = Color.FromArgb(225, 230, 238);
+            t.Back = Color.FromArgb(255, 255, 255); t.Hover = Color.FromArgb(232, 232, 232);
+            t.Text = Color.FromArgb(26, 26, 26);    t.Muted = Color.FromArgb(99, 99, 99); t.Off = Color.FromArgb(160, 160, 160);
+            t.Border = Color.FromArgb(226, 226, 226); t.Separator = Color.FromArgb(226, 226, 226);
         }
         return t;
     }
@@ -121,10 +123,26 @@ public class TrayRenderer : ToolStripProfessionalRenderer {
         using (var brush = new SolidBrush(t.Hover)) using (var path = Rounded(r, 4))
             e.Graphics.FillPath(brush, path);
     }
+    // Icons and text are centred on the row by hand: WinForms places each from
+    // its own padding, which leaves them a few pixels apart.
+    protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e) {
+        if (e.Image == null) return;
+        var at = new Rectangle(11, (e.Item.Height - 16) / 2, 16, 16);
+        if (e.Item.Enabled) { e.Graphics.DrawImage(e.Image, at); return; }
+        using (var faded = new System.Drawing.Imaging.ImageAttributes()) {
+            faded.SetColorMatrix(new System.Drawing.Imaging.ColorMatrix { Matrix33 = 0.45f });
+            e.Graphics.DrawImage(e.Image, at, 0, 0, e.Image.Width, e.Image.Height, GraphicsUnit.Pixel, faded);
+        }
+    }
     protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) {
-        string tag = e.Item.Tag as string;
-        e.TextColor = (tag == "header") ? t.Text : (tag == "muted" || !e.Item.Enabled) ? t.Muted : t.Text;
-        base.OnRenderItemText(e);
+        var row = e.Item as ToolStripMenuItem;
+        bool detail = row != null && (e.TextFormat & TextFormatFlags.Right) != 0;
+        Color color = (detail || (e.Item.Tag as string) == "muted") ? t.Muted : t.Text;
+        if (!e.Item.Enabled) color = t.Off;
+        var box = new Rectangle(e.TextRectangle.X, 0, e.TextRectangle.Width, e.Item.Height);
+        var how = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix
+            | (detail ? TextFormatFlags.Right : TextFormatFlags.Left);
+        TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, box, color, how);
     }
     protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e) {
         int y = e.Item.Height / 2;
@@ -231,91 +249,113 @@ if ($OpenOnly) {
 }
 
 # ---------------------------------------------------------------------- icons
-# A diamond brand mark with a status dot (green idle, amber running with a
-# count, gold review waiting, red stopped).
+$Theme = [TrayTheme]::Make((Test-DarkTheme))
+
+# The diamond mark, one shape per state so it reads without its colour:
+#   idle     neutral outline and centre      working  solid blue, jobs running inside
+#   results  outline with a blue centre      stopped  faint outline with a red slash
+# Neutral parts follow the taskbar: white on dark, near black on light.
 $script:IconHandles = New-Object System.Collections.Generic.List[IntPtr]
 
-function New-GatewayIcon([System.Drawing.Color]$mark, [System.Drawing.Color]$dot, [string]$badge = "") {
-    $size = 32
+$C = @{
+    Blue  = [System.Drawing.Color]::FromArgb(255, 26, 122, 240)
+    Green = [System.Drawing.Color]::FromArgb(255, 52, 178, 108)
+    Amber = [System.Drawing.Color]::FromArgb(255, 224, 146, 32)
+    Gray  = [System.Drawing.Color]::FromArgb(255, 138, 138, 138)
+    Red   = [System.Drawing.Color]::FromArgb(255, 240, 82, 70)
+    White = [System.Drawing.Color]::White
+}
+
+function New-Canvas([int]$size) {
     $bmp = New-Object System.Drawing.Bitmap($size, $size)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
     $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
     $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-    $g.Clear([System.Drawing.Color]::Transparent)
+    return @($bmp, $g)
+}
 
-    $outer = @(
-        (New-Object System.Drawing.PointF(15, 3)), (New-Object System.Drawing.PointF(27, 15)),
-        (New-Object System.Drawing.PointF(15, 27)), (New-Object System.Drawing.PointF(3, 15)))
-    $pen = New-Object System.Drawing.Pen($mark, 2.6)
+function New-Diamond([single]$reach) {
+    return [System.Drawing.PointF[]]@(
+        (New-Object System.Drawing.PointF(16, (16 - $reach))), (New-Object System.Drawing.PointF((16 + $reach), 16)),
+        (New-Object System.Drawing.PointF(16, (16 + $reach))), (New-Object System.Drawing.PointF((16 - $reach), 16)))
+}
+
+function New-Stroke([System.Drawing.Color]$color, [single]$width) {
+    $pen = New-Object System.Drawing.Pen($color, $width)
     $pen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
-    $g.DrawPolygon($pen, $outer)
-    $inner = @(
-        (New-Object System.Drawing.PointF(15, 10.5)), (New-Object System.Drawing.PointF(19.5, 15)),
-        (New-Object System.Drawing.PointF(15, 19.5)), (New-Object System.Drawing.PointF(10.5, 15)))
-    $core = New-Object System.Drawing.SolidBrush($mark)
-    $g.FillPolygon($core, $inner)
+    $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+    return $pen
+}
 
-    $ring = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(235, 18, 18, 22), 2.0)
-    $fill = New-Object System.Drawing.SolidBrush($dot)
-    if ($badge) {
-        $g.FillEllipse($fill, 15, 15, 16, 16); $g.DrawEllipse($ring, 15, 15, 16, 16)
-        $font = New-Object System.Drawing.Font("Segoe UI", 8.5, [System.Drawing.FontStyle]::Bold)
-        $ink = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 12, 12, 14))
-        $sf = New-Object System.Drawing.StringFormat
-        $sf.Alignment = [System.Drawing.StringAlignment]::Center
-        $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
-        $g.DrawString($badge, $font, $ink, (New-Object System.Drawing.RectangleF(15, 15.5, 16, 16)), $sf)
-        $font.Dispose(); $ink.Dispose(); $sf.Dispose()
+# Drawn at 32 px with heavy lines: Windows shows it at 16 to 24.
+function New-GatewayIcon([string]$state, [string]$count = "") {
+    $bmp, $g = New-Canvas 32
+    $mark = $Theme.Mark
+    if ($state -eq "working") {
+        $fill = New-Object System.Drawing.SolidBrush($C.Blue); $edge = New-Stroke $C.Blue 4
+        $g.FillPolygon($fill, (New-Diamond 13.5)); $g.DrawPolygon($edge, (New-Diamond 13.5))
+        $font = New-Object System.Drawing.Font("Segoe UI", 17, [System.Drawing.FontStyle]::Bold, [System.Drawing.GraphicsUnit]::Pixel)
+        # The digit's own outline is centred; a font's line box would sit it low.
+        $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+        $path.AddString($count, $font.FontFamily, [int]$font.Style, 19, (New-Object System.Drawing.PointF(0, 0)), [System.Drawing.StringFormat]::GenericTypographic)
+        $b = $path.GetBounds()
+        $move = New-Object System.Drawing.Drawing2D.Matrix
+        $move.Translate((16 - $b.X - $b.Width / 2), (16 - $b.Y - $b.Height / 2))
+        $path.Transform($move)
+        $ink = New-Object System.Drawing.SolidBrush($C.White)
+        $g.FillPath($ink, $path)
+        foreach ($d in @($fill, $edge, $font, $path, $move, $ink)) { $d.Dispose() }
     } else {
-        $g.FillEllipse($fill, 20, 20, 10, 10); $g.DrawEllipse($ring, 20, 20, 10, 10)
+        $outline = if ($state -eq "stopped") { $C.Gray } else { $mark }
+        $edge = New-Stroke $outline 3.4
+        $g.DrawPolygon($edge, (New-Diamond 13))
+        if ($state -eq "stopped") {
+            $slash = New-Stroke $C.Red 4
+            $g.DrawLine($slash, 7, 25, 25, 7); $slash.Dispose()
+        } else {
+            $core = New-Object System.Drawing.SolidBrush($(if ($state -eq "results") { $C.Blue } else { $mark }))
+            $g.FillPolygon($core, (New-Diamond $(if ($state -eq "results") { 7.5 } else { 5.5 }))); $core.Dispose()
+        }
+        $edge.Dispose()
     }
-    $fill.Dispose(); $ring.Dispose(); $pen.Dispose(); $core.Dispose(); $g.Dispose()
+    $g.Dispose()
     $h = $bmp.GetHicon(); $bmp.Dispose()
     $script:IconHandles.Add($h)
     return [System.Drawing.Icon]::FromHandle($h)
 }
 
+$script:Icons = @{}
+function Get-GatewayIcon([string]$state, [int]$running = 0) {
+    $count = if ($state -ne "working") { "" } elseif ($running -gt 9) { "+" } else { [string]$running }
+    $key = "$($Theme.Dark)|$state|$count"
+    if (-not $script:Icons.ContainsKey($key)) {
+        $icon = New-GatewayIcon $state $count
+        # Without an icon there is no way into the menu: keep the old one, try again next time.
+        if (-not $icon) { return $tray.Icon }
+        $script:Icons[$key] = $icon
+    }
+    return $script:Icons[$key]
+}
+
 # A small round status dot for menu rows.
 function New-Dot([System.Drawing.Color]$color) {
-    $bmp = New-Object System.Drawing.Bitmap(16, 16)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $bmp, $g = New-Canvas 16
     $b = New-Object System.Drawing.SolidBrush($color)
     $g.FillEllipse($b, 4, 4, 8, 8)
     $b.Dispose(); $g.Dispose()
     return $bmp
 }
+$Dot = @{ Green = New-Dot $C.Green; Blue = New-Dot $C.Blue; Amber = New-Dot $C.Amber; Red = New-Dot $C.Red; Gray = New-Dot $C.Gray }
 
-# A check mark drawn in the theme's text color.
-function New-Check([System.Drawing.Color]$color) {
-    $bmp = New-Object System.Drawing.Bitmap(16, 16)
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-    $p = New-Object System.Drawing.Pen($color, 1.6)
-    $p.StartCap = [System.Drawing.Drawing2D.LineCap]::Round; $p.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
-    $g.DrawLines($p, @((New-Object System.Drawing.PointF(3.5, 8.5)), (New-Object System.Drawing.PointF(6.5, 11.5)), (New-Object System.Drawing.PointF(12.5, 4.5))))
-    $p.Dispose(); $g.Dispose()
+# A menu row's icon, from the symbol font Windows 10 and 11 ship with.
+function New-Glyph([int]$code, [System.Drawing.Color]$color) {
+    $bmp, $g = New-Canvas 16
+    $font = New-Object System.Drawing.Font("Segoe MDL2 Assets", 14, [System.Drawing.FontStyle]::Regular, [System.Drawing.GraphicsUnit]::Pixel)
+    $b = New-Object System.Drawing.SolidBrush($color)
+    $g.DrawString([string][char]$code, $font, $b, 1, 1, [System.Drawing.StringFormat]::GenericTypographic)
+    $b.Dispose(); $font.Dispose(); $g.Dispose()
     return $bmp
 }
-
-$C = @{
-    Brand = [System.Drawing.Color]::FromArgb(255, 147, 197, 253)
-    Muted = [System.Drawing.Color]::FromArgb(255, 148, 163, 184)
-    Green = [System.Drawing.Color]::FromArgb(255, 34, 197, 94)
-    Amber = [System.Drawing.Color]::FromArgb(255, 245, 158, 11)
-    Gold  = [System.Drawing.Color]::FromArgb(255, 234, 179, 8)
-    Red   = [System.Drawing.Color]::FromArgb(255, 239, 68, 68)
-}
-$IconIdle    = New-GatewayIcon $C.Brand $C.Green
-$IconReview  = New-GatewayIcon $C.Brand $C.Gold
-$IconStopped = New-GatewayIcon $C.Muted $C.Red
-$script:RunningIcons = @{}
-function Get-RunningIcon([int]$count) {
-    $label = if ($count -gt 9) { "+" } else { [string]$count }
-    if (-not $script:RunningIcons.ContainsKey($label)) { $script:RunningIcons[$label] = New-GatewayIcon $C.Brand $C.Amber $label }
-    return $script:RunningIcons[$label]
-}
-$Dot = @{ Green = New-Dot $C.Green; Amber = New-Dot $C.Amber; Gold = New-Dot $C.Gold; Red = New-Dot $C.Red; Gray = New-Dot $C.Muted }
 
 # ----------------------------------------------------------------- gateway io
 
@@ -392,22 +432,20 @@ function Set-Autostart([bool]$on) {
 
 # ----------------------------------------------------------------------- menu
 
-$Theme = [TrayTheme]::Make((Test-DarkTheme))
-$Check = New-Check $Theme.Text
 $UiFont   = New-Object System.Drawing.Font("Segoe UI", 9.5)
 $BoldFont = New-Object System.Drawing.Font("Segoe UI Semibold", 9.5)
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
-$menu.Renderer = New-Object TrayRenderer($Theme)
 $menu.ShowImageMargin = $true
 $menu.ShowCheckMargin = $false
 $menu.Padding = New-Object System.Windows.Forms.Padding(0, 6, 0, 6)
 $menu.Font = $UiFont
-$menu.BackColor = $Theme.Back
 
-function New-MenuRow([string]$text, [string]$tag = "") {
+$script:Glyphs = @{}   # row -> symbol, so a theme change can redraw them
+function New-MenuRow([string]$text, [string]$tag = "", [int]$glyph = 0) {
     $item = New-Object System.Windows.Forms.ToolStripMenuItem($text)
-    $item.Padding = New-Object System.Windows.Forms.Padding(2, 5, 12, 5)
+    $item.Padding = New-Object System.Windows.Forms.Padding(2, 6, 12, 6)
+    if ($glyph) { $script:Glyphs[$item] = $glyph }
     if ($tag) { $item.Tag = $tag }
     return $item
 }
@@ -417,38 +455,59 @@ function Add-Separator($items) {
     [void]$items.Add($sep)
 }
 
+# Everyday rows first; what you set up once, and what stops things, one level down.
 $miTitle  = New-MenuRow "Subagent Gateway" "header";  $miTitle.Font = $BoldFont
 $miStatus = New-MenuRow "Starting…" "muted"
-$miTitle.Enabled = $true
 foreach ($i in @($miTitle, $miStatus)) { [void]$menu.Items.Add($i) }
 Add-Separator $menu.Items
-$miDash      = New-MenuRow "Open dashboard";  $miDash.Font = $BoldFont
-$miReview    = New-MenuRow "Results"
-$miSettings  = New-MenuRow "Settings…"
-$miProviders = New-MenuRow "Providers"
-foreach ($i in @($miDash, $miReview, $miSettings, $miProviders)) { [void]$menu.Items.Add($i) }
-$miProviders.DropDown.Renderer = $menu.Renderer
-$miProviders.DropDown.BackColor = $Theme.Back
-$miProviders.DropDown.Padding = New-Object System.Windows.Forms.Padding(0, 6, 0, 6)
+$miStart    = New-MenuRow "Start gateway" "" 0xE768;  $miStart.Font = $BoldFont
+$miDash     = New-MenuRow "Open dashboard" "" 0xE80F
+$miReview   = New-MenuRow "Results" "" 0xE73A
+$miSettings = New-MenuRow "Settings" "" 0xE713
+foreach ($i in @($miStart, $miDash, $miReview, $miSettings)) { [void]$menu.Items.Add($i) }
 Add-Separator $menu.Items
-$miToggle  = New-MenuRow "Stop gateway"
-$miRestart = New-MenuRow "Restart gateway"
-foreach ($i in @($miToggle, $miRestart)) { [void]$menu.Items.Add($i) }
+$miProviders = New-MenuRow "Providers" "" 0xE950
+$miConnect   = New-MenuRow "Connect agents" "" 0xE71B
+$miGateway   = New-MenuRow "Gateway" "" 0xE7F4
+foreach ($i in @($miProviders, $miConnect, $miGateway)) { [void]$menu.Items.Add($i) }
 Add-Separator $menu.Items
-$miCopyMcp   = New-MenuRow "Copy MCP config"
-$miLog       = New-MenuRow "Open log"
-$miAutostart = New-MenuRow "Start with Windows"
-foreach ($i in @($miCopyMcp, $miLog, $miAutostart)) { [void]$menu.Items.Add($i) }
-Add-Separator $menu.Items
-$miExit = New-MenuRow "Quit"
+$miExit = New-MenuRow "Quit and stop the gateway" "" 0xE7E8
 [void]$menu.Items.Add($miExit)
+
+$miCopyMcp = New-MenuRow "Copy MCP config" "" 0xE8C8
+$miConnectPage = New-MenuRow "Skill, CLI and other ways…" "" 0xE8A7
+foreach ($i in @($miCopyMcp, $miConnectPage)) { [void]$miConnect.DropDownItems.Add($i) }
+
+$miAutostart = New-MenuRow "Start with Windows"
+$miLog       = New-MenuRow "Open log" "" 0xE8A5
+$miRestart   = New-MenuRow "Restart" "" 0xE72C
+$miStop      = New-MenuRow "Stop" "" 0xE71A
+foreach ($i in @($miAutostart, $miLog)) { [void]$miGateway.DropDownItems.Add($i) }
+Add-Separator $miGateway.DropDownItems
+foreach ($i in @($miRestart, $miStop)) { [void]$miGateway.DropDownItems.Add($i) }
 
 # The title row opens the dashboard too, like other tray apps' headers.
 $miTitle.Add_Click({ [void](Open-Dashboard) })
 
-# Rounded corners on the menu and its submenu, every time they open.
+# Rounded corners on the menu and its submenus, every time they open.
 $menu.Add_Opened({ [TrayNative]::RoundCorners($menu.Handle) })
-$miProviders.DropDown.Add_Opened({ [TrayNative]::RoundCorners($miProviders.DropDown.Handle) })
+foreach ($parent in @($miProviders, $miConnect, $miGateway)) {
+    $parent.DropDown.Padding = New-Object System.Windows.Forms.Padding(0, 6, 0, 6)
+    $parent.DropDown.Add_Opened({ param($s, $e) [TrayNative]::RoundCorners($s.Handle) })
+}
+
+# Paint the menu in the Windows theme; again when it changes, or a white icon
+# would be lost on a taskbar that turned light.
+function Set-MenuTheme {
+    $renderer = New-Object TrayRenderer($Theme)
+    foreach ($strip in @($menu, $miProviders.DropDown, $miConnect.DropDown, $miGateway.DropDown)) {
+        $strip.Renderer = $renderer
+        $strip.BackColor = $Theme.Back
+    }
+    foreach ($row in @($script:Glyphs.Keys)) { $row.Image = New-Glyph $script:Glyphs[$row] $Theme.Muted }
+    $script:Check = New-Glyph 0xE73E $Theme.Text
+}
+Set-MenuTheme
 
 $script:ProvidersSignature = $null
 function Set-ProvidersMenu($providers, [bool]$alive) {
@@ -484,7 +543,7 @@ function Set-ProvidersMenu($providers, [bool]$alive) {
 # ----------------------------------------------------------------------- tray
 
 $tray = New-Object System.Windows.Forms.NotifyIcon
-$tray.Icon = $IconStopped
+$tray.Icon = Get-GatewayIcon "stopped"
 $tray.Text = "Subagent Gateway"
 $tray.ContextMenuStrip = $menu
 $script:LastPending = -1
@@ -496,48 +555,61 @@ function Set-Tooltip([string]$text) {
     $tray.Text = $text
 }
 
+# Stopping loses running and waiting jobs, so the rows that do it say how many.
+function Get-EndsNote([int]$jobs) {
+    if ($jobs -eq 0) { return "" }
+    return "ends $jobs job" + $(if ($jobs -eq 1) { "" } else { "s" })
+}
+
+# Which rows show. Never under an open menu: one late answer from the gateway
+# would shrink it and slide Quit under the pointer.
+$script:Alive = $false
+function Set-Rows {
+    $miStart.Visible = -not $script:Alive
+    foreach ($i in @($miDash, $miReview, $miSettings)) { $i.Visible = $script:Alive }
+}
+$menu.Add_Opening({ Set-Rows })
+
 function Show-State($state) {
-    $miAutostart.Image = if ($state.autostart) { $Check } else { $null }
-    if (-not $state.alive) {
-        $tray.Icon = $IconStopped
+    $miAutostart.Image = if ($state.autostart) { $script:Check } else { $null }
+    $alive = [bool]$state.alive
+    $script:Alive = $alive
+    if (-not $menu.Visible) { Set-Rows }
+    foreach ($i in @($miDash, $miReview, $miSettings, $miConnectPage, $miRestart, $miStop)) { $i.Enabled = $alive }
+    if ($alive -or -not $menu.Visible) {
+        $ends = Get-EndsNote $(if ($alive) { $state.running + $state.queued } else { 0 })
+        foreach ($i in @($miRestart, $miStop, $miExit)) { $i.ShortcutKeyDisplayString = $ends }
+    }
+    if (-not $alive) {
+        $tray.Icon = Get-GatewayIcon "stopped"
         Set-Tooltip "Subagent Gateway: stopped"
         $miStatus.Text  = "Stopped  ·  $BindAddr"
         $miStatus.Image = $Dot.Red
-        foreach ($i in @($miDash, $miReview, $miSettings)) { $i.Enabled = $false }
-        $miReview.Text  = "Results"
-        $miToggle.Text  = "Start gateway"
-        $miToggle.Font  = $BoldFont
-        $miRestart.Enabled = $false
-        $miProviders.Text = "Providers"
         Set-ProvidersMenu @() $false
         return
     }
-    foreach ($i in @($miDash, $miReview, $miSettings, $miRestart)) { $i.Enabled = $true }
-    $miToggle.Text = "Stop gateway"
-    $miToggle.Font = $UiFont
 
     $running = $state.running; $queued = $state.queued; $pending = $state.pending
     $parts = @()
-    if ($running -gt 0) { $parts += "$running running" }
-    if ($queued -gt 0)  { $parts += "$queued queued" }
+    if ($running -gt 0) { $parts += "$running working" }
+    if ($queued -gt 0)  { $parts += "$queued waiting" }
     if ($pending -gt 0) { $parts += "$pending with the main agent" }
     if ($parts.Count -eq 0) { $parts += "Idle" }
     $miStatus.Text = ($parts -join "  ·  ")
-    $miStatus.Image = if ($running -gt 0) { $Dot.Amber } elseif ($pending -gt 0) { $Dot.Gold } else { $Dot.Green }
-    $miReview.Text = if ($pending -gt 0) { "Results  ($pending with the main agent)" } else { "Results" }
+    $miStatus.Image = if ($running -gt 0) { $Dot.Blue } else { $Dot.Green }
+    $miReview.ShortcutKeyDisplayString = if ($pending -gt 0) { "$pending new" } else { "" }
 
     $n = $state.providers.Count
-    $miProviders.Text = if ($n -eq 0) { "Providers  (none yet)" } else { "Providers  ($n)" }
     Set-ProvidersMenu $state.providers $true
 
     if ($running -gt 0) {
-        $tray.Icon = Get-RunningIcon $running
+        $tray.Icon = Get-GatewayIcon "working" $running
         Set-Tooltip ("Subagent Gateway: " + ($parts -join ", "))
     } elseif ($pending -gt 0) {
-        $tray.Icon = $IconReview
+        $tray.Icon = Get-GatewayIcon "results"
         Set-Tooltip "Subagent Gateway: $pending with the main agent"
     } else {
-        $tray.Icon = $IconIdle
+        $tray.Icon = Get-GatewayIcon "idle"
         Set-Tooltip ("Subagent Gateway: idle, $n provider" + $(if ($n -eq 1) { "" } else { "s" }))
     }
 }
@@ -556,6 +628,11 @@ function Get-State {
 }
 
 function Update-TrayState {
+    $dark = Test-DarkTheme
+    if ($dark -ne $Theme.Dark -and -not $menu.Visible) {
+        $script:Theme = [TrayTheme]::Make($dark)
+        Set-MenuTheme
+    }
     $state = Get-State
     Show-State $state
     # Say so once when new work lands in the review queue (not on startup).
@@ -589,27 +666,32 @@ if ($Preview) {
         $bmp = New-Object System.Drawing.Bitmap($menu.Width, $menu.Height)
         $menu.DrawToBitmap($bmp, (New-Object System.Drawing.Rectangle(0, 0, $menu.Width, $menu.Height)))
         $shots += $bmp
-        if ($state.alive) {
-            $miProviders.ShowDropDown(); [System.Windows.Forms.Application]::DoEvents()
-            $dd = $miProviders.DropDown
+        if ($state.alive) { foreach ($parent in @($miProviders, $miConnect, $miGateway)) {
+            $parent.ShowDropDown(); [System.Windows.Forms.Application]::DoEvents()
+            $dd = $parent.DropDown
             $sub = New-Object System.Drawing.Bitmap($dd.Width, $dd.Height)
             $dd.DrawToBitmap($sub, (New-Object System.Drawing.Rectangle(0, 0, $dd.Width, $dd.Height)))
             $shots += $sub
-            $miProviders.HideDropDown()
-        }
+            $parent.HideDropDown()
+        } }
         $menu.Close()
     }
-    $icons = @($IconIdle, (Get-RunningIcon 2), $IconReview, $IconStopped)
+    $icons = @((Get-GatewayIcon "idle"), (Get-GatewayIcon "working" 2), (Get-GatewayIcon "working" 12), (Get-GatewayIcon "results"), (Get-GatewayIcon "stopped"))
     $gap = 24
     $w = [int](($shots | Measure-Object -Property Width -Sum).Sum + $gap * ($shots.Count + 1))
     $h = [int]((($shots | Measure-Object -Property Height -Maximum).Maximum) + 2 * $gap + 48)
     $canvas = New-Object System.Drawing.Bitmap($w, $h)
     $g = [System.Drawing.Graphics]::FromImage($canvas)
-    $g.Clear($(if ($Theme.Back.R -lt 128) { [System.Drawing.Color]::FromArgb(14, 14, 16) } else { [System.Drawing.Color]::FromArgb(222, 226, 232) }))
+    $g.Clear($(if ($Theme.Back.R -lt 128) { [System.Drawing.Color]::FromArgb(28, 28, 28) } else { [System.Drawing.Color]::FromArgb(222, 226, 232) }))
     $x = $gap
     foreach ($s in $shots) { $g.DrawImage($s, $x, $gap); $x += $s.Width + $gap }
     $x = $gap
-    foreach ($ic in $icons) { $g.DrawIcon($ic, (New-Object System.Drawing.Rectangle($x, ($h - 40), 32, 32))); $x += 48 }
+    # Full size, then at the 20 and 16 px a taskbar really uses.
+    $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    foreach ($px in @(32, 20, 16)) {
+        foreach ($ic in $icons) { $pic = $ic.ToBitmap(); $g.DrawImage($pic, $x, ($h - 24 - $px / 2), $px, $px); $pic.Dispose(); $x += $px + 14 }
+        $x += 24
+    }
     $g.Dispose()
     $canvas.Save($PreviewPath, [System.Drawing.Imaging.ImageFormat]::Png)
     Write-Output "preview written: $PreviewPath ($w x $h)"
@@ -627,8 +709,15 @@ $miDash.Add_Click({ [void](Open-Dashboard) })
 $miReview.Add_Click({ [void](Open-Dashboard "reviews") })
 $miSettings.Add_Click({ [void](Open-Dashboard "settings/providers") })
 
-$miToggle.Add_Click({
-    if (Test-GatewayAlive) { Stop-Gateway } else { Start-Gateway | Out-Null; Start-Sleep -Milliseconds 500 }
+$miConnectPage.Add_Click({ [void](Open-Dashboard "settings/connect") })
+
+$miStart.Add_Click({
+    Start-Gateway | Out-Null
+    Start-Sleep -Milliseconds 500
+    Update-TrayState
+})
+$miStop.Add_Click({
+    Stop-Gateway
     Update-TrayState
 })
 $miRestart.Add_Click({
@@ -660,7 +749,7 @@ $miLog.Add_Click({
 })
 $miAutostart.Add_Click({
     Set-Autostart (-not (Test-Autostart))
-    $miAutostart.Image = if (Test-Autostart) { $Check } else { $null }
+    $miAutostart.Image = if (Test-Autostart) { $script:Check } else { $null }
 })
 $miExit.Add_Click({
     $timer.Stop()

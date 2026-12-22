@@ -5,6 +5,7 @@ import { readTranscript, senderName } from "../transcript";
 import type { JobDetail } from "../types";
 import { ArrowUpIcon } from "./icons";
 import Prose from "./Prose";
+import Pulse from "./Pulse";
 import StateIcon, { StateText } from "./StateIcon";
 import Steps from "./Steps";
 
@@ -42,10 +43,10 @@ function LiveLine({ detail, now }: { detail: JobDetail; now: number }) {
   return (
     <li className="step step-live" role="status">
       <span className="step-icon">
-        <StateIcon state={isWaiting(detail) ? "queued" : "working"} />
+        {isWaiting(detail) ? <StateIcon state="queued" /> : <Pulse busy="thinking" size={18} />}
       </span>
       <div className="step-head">
-        <span className="step-text">{verb}</span>
+        <span className="step-text glint">{verb}</span>
         <span className="step-note" aria-hidden>
           {spanText(now - new Date(since).getTime())}
         </span>

@@ -271,33 +271,10 @@ export function liveStep(run: Run): LiveStep {
   return { verb: "Thinking", target: "", since: last?.at ?? run.started_at ?? run.created_at };
 }
 
-export interface TraceSpan {
-  /** Where the call sits in the run so far, from 0 to 1. */
-  from: number;
-  to: number;
-  tone: "ok" | "failed" | "open";
-  label: string;
-}
-
-/** The run as a timeline: a span per tool call, and gaps while the model thinks. */
-export function traceOf(run: Run, now: number): TraceSpan[] {
+/** Tool calls in this run, and how many failed. A follow-up keeps the earlier run's events: those do not count. */
+export function toolCounts(run: Run): { made: number; failed: number } {
   const start = runStart(run);
-  const total = now - start;
-  if (!Number.isFinite(total) || total <= 0) return [];
-  const place = (iso: string) => (new Date(iso).getTime() - start) / total;
-  const spans: TraceSpan[] = [];
-  for (const { event, result } of calls(run.events)) {
-    const from = place(event.at);
-    // A follow-up keeps the earlier run's events: only this run is drawn.
-    if (!(from >= 0)) continue;
-    const text = toolText(String(event.payload.name ?? "tool"), event.payload.arguments, !result);
-    const failed = result !== undefined && toolFailed(String(result.payload.output ?? ""));
-    spans.push({
-      from: Math.min(from, 1),
-      to: Math.min(result ? place(result.at) : 1, 1),
-      tone: result ? (failed ? "failed" : "ok") : "open",
-      label: `${text.verb} ${text.target}`.trim(),
-    });
-  }
-  return spans;
+  const mine = calls(run.events).filter(({ event }) => new Date(event.at).getTime() >= start);
+  const failed = mine.filter(({ result }) => result && toolFailed(String(result.payload.output ?? "")));
+  return { made: mine.length, failed: failed.length };
 }

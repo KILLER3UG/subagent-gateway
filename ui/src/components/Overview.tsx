@@ -1,7 +1,8 @@
 import type { JobView } from "../App";
-import { errorSummary, groupOf, isWaiting, liveStep, projectName, routeHash, spanText, stateOf, taskTitle, traceOf } from "../board";
+import { errorSummary, groupOf, isWaiting, liveStep, projectName, routeHash, spanText, stateOf, taskTitle, toolCounts } from "../board";
 import { ago, formatDuration } from "../format";
 import { flatText, latestThought, outcomeOf } from "../transcript";
+import Pulse from "./Pulse";
 import StateIcon from "./StateIcon";
 
 const RECENT_SHOWN = 6;
@@ -13,38 +14,33 @@ const Byline = ({ job }: { job: JobView }) => (
   </span>
 );
 
-/** The run so far as a timeline: blocks are tool calls, gaps are thinking. */
+/** One subagent at work: its latest thought, and what it is doing this second. */
 function LiveJob({ job, now }: { job: JobView; now: number }) {
   const step = liveStep(job);
-  const spans = traceOf(job, now);
+  const { made, failed } = toolCounts(job);
   const thought = flatText(latestThought(job.messages)).slice(0, 320);
   return (
     <a className="live" href={routeHash({ view: "job", id: job.id })}>
-      <StateIcon state="working" />
+      <Pulse busy={step.verb === "Thinking" ? "thinking" : "tool"} />
       <span className="live-main">
         <span className="live-top">
           <span className="live-title">{taskTitle(job.task)}</span>
           <span className="live-clock">{formatDuration(job, now)}</span>
         </span>
         <Byline job={job} />
-        {thought && <span className="live-thought">{thought}</span>}
-        <span className="trace-line" aria-hidden>
-          {spans.map((span, index) => (
-            <span
-              key={index}
-              className={`trace-span trace-${span.tone}`}
-              style={{ left: `${span.from * 100}%`, width: `${Math.max(0, span.to - span.from) * 100}%` }}
-              title={span.label}
-            />
-          ))}
-        </span>
+        {thought && (
+          <span key={thought} className="live-thought">
+            {thought}
+          </span>
+        )}
         <span className="trace-step">
-          <span>{step.verb}</span>
+          <span className="glint">{step.verb}</span>
           {step.target && <code>{step.target}</code>}
           <span className="trace-since">for {spanText(now - new Date(step.since).getTime()) || "0s"}</span>
-          {spans.length > 0 && (
+          {made > 0 && (
             <span className="trace-count">
-              {spans.length} tool call{spans.length === 1 ? "" : "s"}
+              {made} tool call{made === 1 ? "" : "s"}
+              {failed > 0 && <span className="trace-failed">, {failed} failed</span>}
             </span>
           )}
         </span>

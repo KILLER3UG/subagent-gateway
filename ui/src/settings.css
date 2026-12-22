@@ -207,6 +207,7 @@
 
 /* provider list */
 .st-list {
+  border: 1px solid var(--line);
   overflow: hidden;
   margin: 0;
   padding: 0;
@@ -276,6 +277,7 @@
 
 /* cards */
 .st-card {
+  border: 1px solid var(--line);
   border-radius: var(--r-l);
   background: var(--raise);
   padding: 18px 20px;
@@ -464,6 +466,7 @@
   gap: 10px;
 }
 .st-preset {
+  border: 1px solid var(--line);
   position: relative;
   display: flex;
   flex-direction: column;
@@ -705,6 +708,7 @@
 
 /* gateway settings */
 .st-settings {
+  border: 1px solid var(--line);
   list-style: none;
   margin: 0;
   padding: 0;
@@ -797,6 +801,7 @@
   cursor: not-allowed;
 }
 .st-facts {
+  border: 1px solid var(--line);
   display: grid;
   grid-template-columns: 140px 1fr;
   gap: 10px 16px;
@@ -858,6 +863,7 @@
   backdrop-filter: blur(2px);
 }
 .st-modal {
+  border: 1px solid var(--line);
   width: min(760px, 100%);
   max-height: min(760px, calc(100vh - 48px));
   display: flex;

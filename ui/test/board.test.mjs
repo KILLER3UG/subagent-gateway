@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   errorSummary, groupOf, isWaiting, liveStep, matchesFilter, matchesQuery, parseRoute, plainLine,
-  projectName, routeHash, runStart, spanText, stateOf, taskTitle, toolFailed, toolText, traceOf,
+  projectName, routeHash, runStart, spanText, stateOf, taskTitle, toolFailed, toolCounts, toolText,
 } from "../src/board.ts";
 
 const T0 = Date.parse("2026-01-01T00:00:00Z");
@@ -101,22 +101,18 @@ test("the live step is the open call, else thinking since the last event", () =>
   assert.equal(liveStep(run([], { status: "queued" })).verb, "Waiting for a free slot");
 });
 
-test("the trace places calls in time and leaves an empty tail when nothing happens", () => {
-  const events = [call(10, "a", "read_file", { path: "a" }), result(20, "a", "error: gone")];
-  const spans = traceOf(run(events), T0 + 100_000);
-  assert.deepEqual([spans[0].from, spans[0].to, spans[0].tone], [0.1, 0.2, "failed"]);
-  const open = traceOf(run([call(50, "b", "run_command")]), T0 + 100_000);
-  assert.deepEqual([open[0].from, open[0].to, open[0].tone], [0.5, 1, "open"]);
-  assert.deepEqual(traceOf(run(events), T0), []);
+test("tool calls are counted, with the failed ones", () => {
+  const events = [call(10, "a", "read_file", { path: "a" }), result(20, "a", "error: gone"), call(30, "b", "run_command")];
+  assert.deepEqual(toolCounts(run(events)), { made: 2, failed: 1 });
+  assert.deepEqual(toolCounts(run([])), { made: 0, failed: 0 });
 });
 
-test("a follow-up is timed and drawn from its own start", () => {
+test("a follow-up is timed and counted from its own start", () => {
   // The gateway keeps the first run's started_at when a job is continued.
   const began = (seconds) => ({ seq: 0, type: "job", at: at(seconds), payload: { status: "running" } });
   const events = [began(0), call(1, "a", "read_file"), result(2, "a"), began(3600), call(3650, "b", "read_file"), result(3660, "b")];
   assert.equal(runStart(run(events)), T0 + 3600_000);
-  const spans = traceOf(run(events), T0 + 3700_000);
-  assert.deepEqual(spans.map((span) => [span.from, span.to]), [[0.5, 0.6]]);
+  assert.deepEqual(toolCounts(run(events)), { made: 1, failed: 0 });
   assert.equal(runStart(run([])), T0);
 });
 

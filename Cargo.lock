@@ -2718,6 +2718,7 @@ dependencies = [
  "dotenvy",
  "futures",
  "keyring",
+ "libc",
  "regex",
  "reqwest",
  "rusqlite",

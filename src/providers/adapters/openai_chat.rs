@@ -12,10 +12,11 @@ pub struct OpenAiChat;
 fn to_wire(message: &Message) -> Value {
     match message {
         Message::System { content } => json!({ "role": "system", "content": content }),
-        Message::User { content } => json!({ "role": "user", "content": content }),
+        Message::User { content, .. } => json!({ "role": "user", "content": content }),
         Message::Assistant {
             content,
             tool_calls,
+            ..
         } => {
             let content = if content.is_empty() {
                 Value::Null
@@ -50,6 +51,39 @@ fn to_wire(message: &Message) -> Value {
     }
 }
 
+/// A new goal can follow the task directly. Some chat templates refuse two user
+/// messages in a row, so those go out as one.
+fn conversation(messages: &[Message]) -> Vec<Value> {
+    let mut wire: Vec<Value> = Vec::new();
+    for message in messages {
+        match (message, wire.last_mut()) {
+            (Message::User { content, .. }, Some(last)) if last["role"] == "user" => {
+                let before = last["content"].as_str().unwrap_or_default();
+                last["content"] = json!(format!("{before}\n\n{content}"));
+            }
+            _ => wire.push(to_wire(message)),
+        }
+    }
+    wire
+}
+
+/// Local servers often leave the reasoning in the answer, as a leading
+/// `<think>` block. Returns (reasoning, answer).
+fn split_think(text: &str) -> (String, String) {
+    let trimmed = text.trim_start();
+    let found = match trimmed.strip_prefix("<think>") {
+        Some(rest) => rest.split_once("</think>"),
+        // Some chat templates put the opening tag in the prompt, so only the
+        // closing one comes back, on a line of its own.
+        None => trimmed
+            .split_once("\n</think>")
+            .filter(|(_, answer)| answer.is_empty() || answer.starts_with(['\n', '\r'])),
+    };
+    found
+        .map(|(thinking, answer)| (thinking.trim().to_string(), answer.trim_start().to_string()))
+        .unwrap_or_else(|| (String::new(), text.to_string()))
+}
+
 #[async_trait]
 impl ProtocolAdapter for OpenAiChat {
     fn name(&self) -> &'static str {
@@ -67,7 +101,7 @@ impl ProtocolAdapter for OpenAiChat {
         let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
         let mut body = json!({
             "model": model,
-            "messages": messages.iter().map(to_wire).collect::<Vec<_>>(),
+            "messages": conversation(messages),
         });
         if !tools.is_empty() {
             body["tools"] = Value::Array(
@@ -108,6 +142,13 @@ impl ProtocolAdapter for OpenAiChat {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        // DeepSeek, Qwen and vLLM say `reasoning_content`; OpenRouter and Ollama `reasoning`.
+        let reasoning = ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|key| message.get(key).and_then(Value::as_str))
+            .unwrap_or_default();
+        let (inline, text) = split_think(&text);
+        let thinking = if reasoning.is_empty() { inline } else { reasoning.to_string() };
         let mut tool_calls = Vec::new();
         if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
@@ -129,8 +170,34 @@ impl ProtocolAdapter for OpenAiChat {
         }
         Ok(ModelReply {
             text,
+            thinking,
             tool_calls,
             usage: data.get("usage").cloned(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_in_the_answer_is_split_off_with_or_without_its_opening_tag() {
+        let split = |text| split_think(text);
+        let parts = ("why".to_string(), "42".to_string());
+        assert_eq!(split("<think>\nwhy\n</think>\n\n42"), parts);
+        assert_eq!(split("why\n</think>\n\n42"), parts);
+        for whole in ["42", "Close it with `</think>` first.", "<think> never closed"] {
+            assert_eq!(split(whole), (String::new(), whole.to_string()));
+        }
+    }
+
+    #[test]
+    fn a_new_goal_right_after_the_task_goes_out_as_one_message() {
+        let user = |text: &str| Message::User { content: text.into(), from: None };
+        assert_eq!(
+            conversation(&[user("task"), user("new goal")]),
+            [json!({ "role": "user", "content": "task\n\nnew goal" })]
+        );
     }
 }

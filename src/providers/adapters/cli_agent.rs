@@ -9,6 +9,7 @@ use std::process::Stdio;
 use async_trait::async_trait;
 use tokio::process::Command;
 
+use crate::agent::tools::shell::ProcessTree;
 use crate::messages::{Message, ModelReply, ToolSpec};
 use crate::providers::Provider;
 
@@ -25,7 +26,7 @@ fn compose_prompt(messages: &[Message]) -> String {
                 prompt.push_str(content);
                 prompt.push('\n');
             }
-            Message::User { content } => {
+            Message::User { content, .. } => {
                 prompt.push_str("[user]\n");
                 prompt.push_str(content);
                 prompt.push('\n');
@@ -175,8 +176,16 @@ impl ProtocolAdapter for CliAgent {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        #[cfg(unix)]
+        crate::agent::tools::shell::own_session(&mut cmd);
+
+        let failed = |error: std::io::Error| ProviderError::new(format!("could not run {program}: {error}"));
+        let child = cmd.spawn().map_err(failed)?;
+        // A timeout, a cancel or a new goal drops this call. The agent's own
+        // children must end with it, or they keep editing the workspace.
+        let tree = ProcessTree::of(&child);
         let timeout_s = provider.timeout();
-        let output = tokio::time::timeout(safe_timeout(timeout_s), cmd.output())
+        let output = tokio::time::timeout(safe_timeout(timeout_s), child.wait_with_output())
             .await
             .map_err(|_| {
                 ProviderError::new(format!(
@@ -185,7 +194,8 @@ impl ProtocolAdapter for CliAgent {
                      SUBAGENT_PROVIDER_TIMEOUT"
                 ))
             })?
-            .map_err(|error| ProviderError::new(format!("could not run {program}: {error}")))?;
+            .map_err(failed)?;
+        tree.release();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !output.status.success() {
@@ -197,8 +207,43 @@ impl ProtocolAdapter for CliAgent {
         }
         Ok(ModelReply {
             text: stdout.trim().to_string(),
+            thinking: String::new(),
             tool_calls: Vec::new(),
             usage: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// An agent whose own child writes a file later, the way a CLI's launcher
+    /// or shell command would.
+    fn agent_with_a_slow_child(dir: &Path) -> Vec<String> {
+        if cfg!(windows) {
+            std::fs::write(dir.join("inner.cmd"), "@ping -n 4 127.0.0.1 >NUL\r\n@echo x>late.txt\r\n").unwrap();
+            std::fs::write(dir.join("outer.cmd"), "@cmd /D /C .\\inner.cmd\r\n").unwrap();
+            ["cmd", "/D", "/C", ".\\outer.cmd"].map(String::from).to_vec()
+        } else {
+            std::fs::write(dir.join("outer.sh"), "sh -c 'sleep 3; echo x > late.txt'\ntrue\n").unwrap();
+            ["sh", "outer.sh"].map(String::from).to_vec()
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_cli_agent_ends_the_processes_it_started() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider: Provider = serde_json::from_value(serde_json::json!({
+            "name": "cli", "protocol": "cli", "command": agent_with_a_slow_child(dir.path())
+        }))
+        .unwrap();
+        let messages = [Message::User { content: "go".into(), from: None }];
+        let call = CliAgent.complete(&provider, "m", &messages, &[], dir.path());
+        let early = tokio::time::timeout(Duration::from_millis(1200), call).await;
+        assert!(early.is_err(), "the agent ended by itself: {early:?}");
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!dir.path().join("late.txt").exists(), "the agent's child kept working");
     }
 }

@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, clearToken, setToken } from "./api";
-import { groupOf, parseRoute, projectName, routeHash } from "./board";
+import { groupOf, parseRoute, routeHash, taskTitle } from "./board";
 import type { JobFilter, Route } from "./board";
 import type { GatewayEvent, Job, JobDetail, JobEvent, JobStatus, Provider, ReviewSummary } from "./types";
-import Board from "./components/Board";
-import { ChevronLeftIcon } from "./components/icons";
 import JobChat from "./components/JobChat";
+import JobList from "./components/JobList";
+import Overview from "./components/Overview";
+import Rail from "./components/Rail";
 import ReviewView from "./components/ReviewView";
 import Settings, { SECTIONS, SettingsNav } from "./components/Settings";
 import type { SettingsSection } from "./components/Settings";
-import Sidebar from "./components/Sidebar";
 import TopBar from "./components/TopBar";
 import type { Connection } from "./components/TopBar";
+import { providerHealth } from "./providerKit";
 
 /** Matches the stylesheet: below this the sidebar opens over the page. */
-const NARROW = "(max-width: 760px)";
+const NARROW = "(max-width: 900px)";
 
 function go(route: Route) {
   window.location.hash = routeHash(route);
@@ -22,6 +23,8 @@ function go(route: Route) {
 
 export interface JobView extends Job {
   events: JobEvent[];
+  /** Only for jobs loaded one by one: the list leaves the transcript out. */
+  messages?: JobDetail["messages"];
 }
 
 function merge(previous: Map<string, JobView>, job: Job, events: JobEvent[]): Map<string, JobView> {
@@ -274,34 +277,20 @@ export default function App() {
     () => [...jobs.values()].sort((a, b) => b.created_at.localeCompare(a.created_at)),
     [jobs],
   );
-  const providerCounts = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const job of all) map[job.provider] = (map[job.provider] ?? 0) + 1;
-    return map;
-  }, [all]);
-  const pendingReviews = reviews.filter((item) => groupOf(item.job) === "review").length;
   const active = all.filter((job) => groupOf(job) === "working");
-
-  useEffect(() => {
-    document.title = `${pendingReviews ? `(${pendingReviews}) ` : ""}Subagent Gateway`;
-  }, [pendingReviews]);
+  const flags = useMemo(() => new Map(reviews.map((item) => [item.job.id, item.concerns.length])), [reviews]);
+  const unwell = providers.find((provider) => providerHealth(provider).tone !== "ok");
+  const warning = unwell ? `${unwell.name}: ${providerHealth(unwell).label}` : null;
 
   const navOpen = narrow ? overlayOpen : sidebarOpen;
   const title =
-    route.view === "settings" ? (
-      "Settings"
-    ) : route.view === "reviews" ? (
-      "Review"
-    ) : route.view === "job" ? (
-      <>
-        <a className="topbar-back" href={routeHash({ view: "jobs" })}>
-          <ChevronLeftIcon /> Subagents
-        </a>
-        {detail && <span>{projectName(detail.workspace)}</span>}
-      </>
-    ) : (
-      "Subagents"
-    );
+    route.view === "settings"
+      ? "Settings"
+      : route.view === "reviews"
+        ? "Results"
+        : route.view === "job"
+          ? detail && taskTitle(detail.task)
+          : "Overview";
 
   const emptyBoard = !loaded ? null : providers.length === 0 ? (
     <div className="empty">
@@ -324,28 +313,29 @@ export default function App() {
 
   return (
     <div className={`app ${navOpen ? "" : "sidebar-closed"}`}>
+      <Rail view={route.view} warning={warning} />
       {route.view === "settings" ? (
-        <SettingsNav
-          section={section}
-          onSection={(next) => go({ view: "settings", section: next })}
-          onBack={() => go({ view: "jobs" })}
-          version={version}
-        />
+        <SettingsNav section={section} onSection={(next) => go({ view: "settings", section: next })} version={version} />
       ) : (
-        <Sidebar
-          view={route.view}
-          working={active.length}
-          pendingReviews={pendingReviews}
-          providers={providers}
-          providerCounts={providerCounts}
-          providerFilter={providerFilter}
-          onProvider={(value) => {
-            setProviderFilter(value);
-            setOverlayOpen(false);
-            go({ view: "jobs" });
-          }}
-          loaded={loaded}
-        />
+        // Results has a list of its own.
+        route.view !== "reviews" && (
+          <JobList
+            jobs={all}
+            open={selected}
+            now={now}
+            query={query}
+            onQuery={setQuery}
+            provider={providerFilter}
+            onProvider={setProviderFilter}
+            flags={flags}
+            onReveal={() => {
+              if (window.matchMedia(NARROW).matches) setOverlayOpen(true);
+              else setSidebarOpen(true);
+            }}
+            filter={filter}
+            onFilter={setFilter}
+          />
+        )
       )}
       {covering && <div className="nav-backdrop" onClick={() => setOverlayOpen(false)} />}
 
@@ -354,7 +344,7 @@ export default function App() {
           title={title}
           connection={connection}
           sidebarOpen={navOpen}
-          onToggleSidebar={() => {
+          onToggleSidebar={route.view === "reviews" ? undefined : () => {
             // Ask now: right after a resize the state can still hold the old width.
             const isNarrow = window.matchMedia(NARROW).matches;
             setNarrow(isNarrow);
@@ -449,19 +439,10 @@ export default function App() {
             version={reviewVersion}
             onDecided={() => void refreshReviews()}
           />
+        ) : all.length === 0 ? (
+          <main className="content">{emptyBoard}</main>
         ) : (
-          <Board
-            jobs={all}
-            summaries={reviews}
-            now={now}
-            filter={filter}
-            onFilter={setFilter}
-            query={query}
-            onQuery={setQuery}
-            providerFilter={providerFilter}
-            onClearProvider={() => setProviderFilter(null)}
-            empty={emptyBoard}
-          />
+          <Overview jobs={all} now={now} />
         )}
       </div>
       {toast && (

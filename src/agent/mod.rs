@@ -1,16 +1,27 @@
 //! The subagent loop: model turn -> tool calls -> tool results -> repeat.
+pub mod inbox;
 pub mod tools;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::messages::{Message, ToolSpec};
+use crate::messages::{Message, Thought, ToolSpec};
 use crate::providers::adapters::adapter_for;
 use crate::providers::Provider;
 
+use inbox::Inbox;
+use crate::providers::adapters::truncate;
 use tools::ToolBox;
+
+/// Characters of reasoning kept per reply: it is stored and sent with the job.
+const MAX_THOUGHT: usize = 20_000;
+
+/// Results of calls a new message cut short. The review leaves these out:
+/// stopping them says nothing about the subagent's work.
+pub const INTERRUPTED: &str = "error: interrupted by a new message";
+pub const SKIPPED: &str = "error: skipped, a new message arrived first";
 
 /// How to handle transient provider failures.
 #[derive(Debug, Clone)]
@@ -81,6 +92,7 @@ pub async fn run_subagent<F, G>(
     max_turns: u32,
     retry: &RetryPolicy,
     cancel: &AtomicBool,
+    inbox: &Inbox,
     mut emit: F,
     mut persist: G,
 ) -> RunResult
@@ -98,7 +110,23 @@ where
     let mut usage = None;
     let mut last_text = String::new();
 
-    for turn in 1..=max_turns {
+    let mut turn = 0;
+    let mut turns_left = max_turns;
+
+    'run: while turns_left > 0 || !inbox.close_if_empty() {
+        // Read before every turn. A new goal gets a full turn budget, as a follow-up does.
+        for note in inbox.take() {
+            emit("message", serde_json::json!({ "text": &note.text, "from": &note.from }));
+            let message = Message::User {
+                content: note.text,
+                from: note.from,
+            };
+            messages.push(message.clone());
+            persist(&message);
+            turns_left = max_turns;
+        }
+        turn += 1;
+        turns_left -= 1;
         if cancel.load(Ordering::Relaxed) {
             return RunResult {
                 output: last_text,
@@ -114,10 +142,12 @@ where
         );
 
         let mut attempt = 0;
+        let mut asked = Instant::now();
         let reply = loop {
             let outcome = tokio::select! {
                 res = adapter.complete(provider, model, &messages, &specs, workspace) => Some(res),
                 _ = wait_cancel(cancel) => None,
+                _ = inbox.arrived() => continue 'run,
             };
             let Some(outcome) = outcome else {
                 return RunResult {
@@ -132,6 +162,9 @@ where
                 Err(error) => error,
             };
             if !error.retryable || attempt >= retry.retries {
+                if !inbox.close_if_empty() {
+                    continue 'run;
+                }
                 let mut message = error.to_string();
                 if attempt > 0 {
                     message.push_str(&format!(" (gave up after {} attempts)", attempt + 1));
@@ -155,7 +188,11 @@ where
                     "error": error.to_string(),
                 }),
             );
-            if !pause(delay, cancel).await {
+            let waited = tokio::select! {
+                waited = pause(delay, cancel) => waited,
+                _ = inbox.arrived() => continue 'run,
+            };
+            if !waited {
                 return RunResult {
                     output: last_text,
                     error: Some("cancelled".into()),
@@ -163,7 +200,12 @@ where
                     turns: turn,
                 };
             }
+            asked = Instant::now();
         };
+        let thought = Some(Thought {
+            text: truncate(&reply.thinking, MAX_THOUGHT),
+            ms: asked.elapsed().as_millis() as u64,
+        });
 
         if reply.usage.is_some() {
             usage = reply.usage;
@@ -174,10 +216,17 @@ where
         }
         if reply.tool_calls.is_empty() {
             // Persist the final answer too: a continued session replays it.
-            persist(&Message::Assistant {
+            let answer = Message::Assistant {
                 content: reply.text.clone(),
                 tool_calls: Vec::new(),
-            });
+                thought,
+            };
+            persist(&answer);
+            // A message can arrive with the answer: then the run goes on.
+            if !inbox.close_if_empty() {
+                messages.push(answer);
+                continue 'run;
+            }
             return RunResult {
                 output: reply.text,
                 error: None,
@@ -189,23 +238,32 @@ where
         let assistant = Message::Assistant {
             content: reply.text.clone(),
             tool_calls: reply.tool_calls.clone(),
+            thought,
         };
         messages.push(assistant.clone());
         persist(&assistant);
 
         let total_calls = reply.tool_calls.len();
         for (idx, call) in reply.tool_calls.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+            let cancelled = cancel.load(Ordering::Relaxed);
+            if cancelled || !inbox.is_empty() {
                 // Close out any remaining tool calls so the persisted transcript
                 // stays valid if the session is continued later.
                 for remaining in &reply.tool_calls[idx..total_calls] {
                     let message = Message::Tool {
                         tool_call_id: remaining.id.clone(),
                         name: remaining.name.clone(),
-                        content: "error: cancelled".to_string(),
+                        content: if cancelled {
+                            "error: cancelled".to_string()
+                        } else {
+                            SKIPPED.to_string()
+                        },
                     };
                     messages.push(message.clone());
                     persist(&message);
+                }
+                if !cancelled {
+                    continue 'run;
                 }
                 return RunResult {
                     output: last_text,
@@ -218,13 +276,22 @@ where
                 "tool_call",
                 serde_json::json!({ "id": call.id, "name": call.name, "arguments": call.arguments }),
             );
-            let result = tools::execute(tools, &call.name, call.arguments.clone()).await;
+            let work = tools::execute(tools, &call.name, call.arguments.clone());
+            // File writes are quick and must be recorded, so they always finish.
+            let result = if matches!(call.name.as_str(), "write_file" | "edit_file") {
+                work.await
+            } else {
+                tokio::select! {
+                    result = work => result,
+                    _ = inbox.arrived() => INTERRUPTED.to_string(),
+                }
+            };
             emit(
                 "tool_result",
                 serde_json::json!({
                     "id": call.id,
                     "name": call.name,
-                    "output": crate::providers::adapters::truncate(&result, 4000),
+                    "output": truncate(&result, 4000),
                 }),
             );
             let message = Message::Tool {
@@ -245,6 +312,6 @@ where
         },
         error: None,
         usage,
-        turns: max_turns,
+        turns: turn,
     }
 }

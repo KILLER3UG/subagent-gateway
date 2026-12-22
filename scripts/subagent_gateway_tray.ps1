@@ -81,13 +81,13 @@ public class TrayTheme {
     public static TrayTheme Make(bool dark) {
         var t = new TrayTheme();
         if (dark) {
-            t.Back = Color.FromArgb(32, 32, 34);   t.Hover = Color.FromArgb(56, 56, 60);
-            t.Text = Color.FromArgb(240, 240, 242); t.Muted = Color.FromArgb(150, 150, 158);
-            t.Border = Color.FromArgb(60, 60, 64);  t.Separator = Color.FromArgb(52, 52, 56);
+            t.Back = Color.FromArgb(35, 39, 47);   t.Hover = Color.FromArgb(62, 68, 80);
+            t.Text = Color.FromArgb(238, 240, 245); t.Muted = Color.FromArgb(162, 171, 188);
+            t.Border = Color.FromArgb(57, 62, 73);  t.Separator = Color.FromArgb(57, 62, 73);
         } else {
-            t.Back = Color.FromArgb(250, 250, 250); t.Hover = Color.FromArgb(232, 232, 236);
-            t.Text = Color.FromArgb(24, 24, 27);    t.Muted = Color.FromArgb(108, 108, 116);
-            t.Border = Color.FromArgb(218, 218, 224); t.Separator = Color.FromArgb(228, 228, 232);
+            t.Back = Color.FromArgb(246, 248, 251); t.Hover = Color.FromArgb(227, 232, 240);
+            t.Text = Color.FromArgb(26, 32, 48);    t.Muted = Color.FromArgb(92, 102, 124);
+            t.Border = Color.FromArgb(225, 230, 238); t.Separator = Color.FromArgb(225, 230, 238);
         }
         return t;
     }
@@ -423,7 +423,7 @@ $miTitle.Enabled = $true
 foreach ($i in @($miTitle, $miStatus)) { [void]$menu.Items.Add($i) }
 Add-Separator $menu.Items
 $miDash      = New-MenuRow "Open dashboard";  $miDash.Font = $BoldFont
-$miReview    = New-MenuRow "Review queue"
+$miReview    = New-MenuRow "Results"
 $miSettings  = New-MenuRow "Settings…"
 $miProviders = New-MenuRow "Providers"
 foreach ($i in @($miDash, $miReview, $miSettings, $miProviders)) { [void]$menu.Items.Add($i) }
@@ -504,7 +504,7 @@ function Show-State($state) {
         $miStatus.Text  = "Stopped  ·  $BindAddr"
         $miStatus.Image = $Dot.Red
         foreach ($i in @($miDash, $miReview, $miSettings)) { $i.Enabled = $false }
-        $miReview.Text  = "Review queue"
+        $miReview.Text  = "Results"
         $miToggle.Text  = "Start gateway"
         $miToggle.Font  = $BoldFont
         $miRestart.Enabled = $false
@@ -520,11 +520,11 @@ function Show-State($state) {
     $parts = @()
     if ($running -gt 0) { $parts += "$running running" }
     if ($queued -gt 0)  { $parts += "$queued queued" }
-    if ($pending -gt 0) { $parts += "$pending to review" }
+    if ($pending -gt 0) { $parts += "$pending with the main agent" }
     if ($parts.Count -eq 0) { $parts += "Idle" }
     $miStatus.Text = ($parts -join "  ·  ")
     $miStatus.Image = if ($running -gt 0) { $Dot.Amber } elseif ($pending -gt 0) { $Dot.Gold } else { $Dot.Green }
-    $miReview.Text = if ($pending -gt 0) { "Review queue  ($pending)" } else { "Review queue" }
+    $miReview.Text = if ($pending -gt 0) { "Results  ($pending with the main agent)" } else { "Results" }
 
     $n = $state.providers.Count
     $miProviders.Text = if ($n -eq 0) { "Providers  (none yet)" } else { "Providers  ($n)" }
@@ -535,7 +535,7 @@ function Show-State($state) {
         Set-Tooltip ("Subagent Gateway: " + ($parts -join ", "))
     } elseif ($pending -gt 0) {
         $tray.Icon = $IconReview
-        Set-Tooltip "Subagent Gateway: $pending to review"
+        Set-Tooltip "Subagent Gateway: $pending with the main agent"
     } else {
         $tray.Icon = $IconIdle
         Set-Tooltip ("Subagent Gateway: idle, $n provider" + $(if ($n -eq 1) { "" } else { "s" }))
@@ -562,8 +562,8 @@ function Update-TrayState {
     if ($state.alive -and $script:LastPending -ge 0 -and $state.pending -gt $script:LastPending) {
         $new = $state.pending - $script:LastPending
         $script:BalloonTarget = "reviews"
-        $tray.ShowBalloonTip(4000, "Ready for review",
-            ("{0} subagent result{1} waiting. Click to review." -f $new, $(if ($new -eq 1) { "" } else { "s" })),
+        $tray.ShowBalloonTip(4000, "Subagent finished",
+            ("{0} result{1} with the main agent. Click to look." -f $new, $(if ($new -eq 1) { "" } else { "s" })),
             [System.Windows.Forms.ToolTipIcon]::Info)
     }
     $script:LastPending = if ($state.alive) { $state.pending } else { -1 }

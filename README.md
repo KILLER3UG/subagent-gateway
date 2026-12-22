@@ -45,7 +45,10 @@ LM Studio · OpenAI · Anthropic · Gemini · OpenRouter · any CLI agent
 - **Resilient provider calls** - a configurable reply timeout with errors that name the real
   cause, and retries with exponential backoff for connection failures, 408, 429 and 5xx
   (honouring `Retry-After`). Timeouts are not retried: the same request would time out again.
-- **Multi-turn sessions** - continue any finished subagent with `POST /jobs/{id}/messages`.
+- **Multi-turn sessions** - continue any finished subagent with `POST /jobs/{id}/messages`. Add
+  `"interrupt": true` to change the goal of one that is still running: it drops its current step
+  and goes on in the same run. When a person does this in the dashboard, `wait_job` and `get_job`
+  tell the main agent in `goal_changed_by_user`.
 - **Review before accepting** - each run ends with a report of the files changed (with line
   diffs) and commands run, as seen by the gateway, and stays `pending` until the main agent
   accepts or rejects it. Subagents cannot decide their own review. Changes are attributed:
@@ -54,10 +57,11 @@ LM Studio · OpenAI · Anthropic · Gemini · OpenRouter · any CLI agent
   leftover scratch files (`.scratch_*`, `*.bak`, `tmp_*`...) are flagged.
 - **No two jobs on one file** - a running job owns the files it has written; another job's
   file tools are refused until its run ends, and jobs sharing a folder get a warning.
-- **Live dashboard** - every job streams over SSE, grouped by what it needs from you (working,
-  needs review, finished), with search and a timeline of each running job's tool calls.
-  Click a job for its transcript. The Review view lists runs waiting for a verdict with their
-  red flags, line diffs and command results, and accepts or rejects them (with the review key).
+- **Live dashboard** - every job streams over SSE, grouped by who has it (working,
+  with the main agent, finished), with search and a timeline of each running job's tool calls.
+  Click a job to follow its thinking, tool calls and answers, and to change its goal while it runs.
+  Results lists finished runs with their red flags, line diffs and command results. The main agent
+  decides on them; with the review key you can too.
 - **Parallelism** - up to `SUBAGENT_MAX_PARALLEL` subagents at once (default 4), the rest queue.
 
 ## Quickstart
@@ -97,9 +101,9 @@ and `subagent-app`, the dashboard window; that one only works on Windows so far)
 
 On Windows, run `wscript.exe scripts\start_subagent_gateway.vbs` to run `subagent-gateway`
 silently in the background with a tray icon. The icon shows the state at a glance (green idle,
-amber with a count while jobs run, gold when work waits for review, red when stopped); a
-notification appears when new results land in the review queue. Its menu follows the Windows
-light/dark theme and has: status, Open dashboard, Review queue, Settings…, a Providers submenu
+amber with a count while jobs run, gold when results are with the main agent, red when
+stopped); a notification appears when new results land. Its menu follows the Windows
+light/dark theme and has: status, Open dashboard, Results, Settings…, a Providers submenu
 (each provider's health and default model), Start/Stop/Restart, Copy MCP config, Open log,
 **Start with Windows**, and Quit. Stop only stops the gateway on the tray's own port.
 
@@ -120,7 +124,7 @@ layers Tauri is built on. The gateway stays headless; the window only loads its 
 
 ```powershell
 subagent-app                       # open the dashboard, or bring the open window forward as it is
-subagent-app reviews               # ...on the review queue
+subagent-app reviews               # ...on Results
 subagent-app settings/providers    # ...on Settings > Providers (also: jobs, settings/gateway, settings/connect)
 subagent dashboard [PAGE]          # the same from the CLI (--browser for a browser tab)
 ```
@@ -318,8 +322,9 @@ subagent run [OPTIONS] <TASK>      start a subagent and wait for its answer
 
 subagent list [--status STATUS] [--limit N]  recent jobs
 subagent show <ID> [--follow]      transcript + output
-subagent send <ID> <MESSAGE> [--wait] [--follow] [--timeout SECS]
+subagent send <ID> <MESSAGE> [--interrupt] [--wait] [--follow] [--timeout SECS]
                                   continue a finished job with a follow-up message
+                                  (--interrupt: also redirect one that is still running)
 subagent wait <ID> [--follow] [--timeout SECS]
                                   wait for a job, then print its answer and review
                                   (exit 1 if it failed, 2 if --timeout passed first)
@@ -438,7 +443,7 @@ The gateway never reads a path it is given; the library lives in `<data dir>/ski
 | GET | `/jobs?status=&limit=` | list jobs |
 | GET | `/jobs/{id}` | job detail: transcript + events |
 | POST | `/jobs/{id}/cancel` | ask a running job to stop |
-| POST | `/jobs/{id}/messages` | continue the session `{message}` |
+| POST | `/jobs/{id}/messages` | continue the session `{message, interrupt?, from?}` |
 | GET | `/jobs/{id}/review` | review state plus the evidence from each run |
 | POST | `/jobs/{id}/review` | decide it `{decision: "accept" or "reject", key, note?, retry?}` |
 | GET | `/jobs/{id}/events` | SSE stream for one job (replays history, then live) |
@@ -507,7 +512,9 @@ src/
 skills/
   subagent-gateway/SKILL.md   built-in operator skill for external harnesses
 ui/                      React + TypeScript dashboard
-ui/src/components/ReviewView.tsx   review queue, report and verdict
+ui/src/transcript.ts               thinking, tool calls and answers as one timeline
+ui/src/components/JobChat.tsx      a job's transcript, and changing its goal
+ui/src/components/ReviewView.tsx   results: report and verdict
 ui/src/components/DiffView.tsx     line diffs with old/new line numbers
 tests/gateway.rs         end-to-end tests against a fake multi-protocol provider
 ```

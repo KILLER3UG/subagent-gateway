@@ -57,11 +57,11 @@ impl Captured {
 /// Windows starting before the shell is added to the job), so callers must not
 /// rely on this to close the output pipes.
 #[cfg(windows)]
-struct ProcessTree(Option<std::os::windows::io::OwnedHandle>);
+pub(crate) struct ProcessTree(Option<std::os::windows::io::OwnedHandle>);
 
 #[cfg(windows)]
 impl ProcessTree {
-    fn of(child: &Child) -> Self {
+    pub(crate) fn of(child: &Child) -> Self {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -94,7 +94,7 @@ impl ProcessTree {
         }
     }
 
-    fn release(mut self) {
+    pub(crate) fn release(mut self) {
         self.0 = None;
     }
 }
@@ -115,15 +115,15 @@ impl Drop for ProcessTree {
 /// See the Windows version. Holds the group id, which is the shell's pid because
 /// it calls `setsid` as it starts.
 #[cfg(unix)]
-struct ProcessTree(Option<libc::pid_t>);
+pub(crate) struct ProcessTree(Option<libc::pid_t>);
 
 #[cfg(unix)]
 impl ProcessTree {
-    fn of(child: &Child) -> Self {
+    pub(crate) fn of(child: &Child) -> Self {
         Self(child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()))
     }
 
-    fn release(mut self) {
+    pub(crate) fn release(mut self) {
         self.0 = None;
     }
 }
@@ -138,6 +138,21 @@ impl Drop for ProcessTree {
                 libc::killpg(group, libc::SIGKILL);
             }
         }
+    }
+}
+
+/// `ProcessTree` needs this on Unix: it ends the group the child leads.
+///
+/// A new session, not just a new process group: a background group that still
+/// has the gateway's terminal is frozen when it touches /dev/tty.
+#[cfg(unix)]
+pub(crate) fn own_session(cmd: &mut Command) {
+    // SAFETY: setsid is async-signal-safe and touches no memory.
+    unsafe {
+        cmd.pre_exec(|| match libc::setsid() {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
     }
 }
 
@@ -204,15 +219,7 @@ impl Tool for RunCommand {
         let mut cmd = {
             let mut cmd = Command::new("sh");
             cmd.arg("-c").arg(command);
-            // A new session, not just a new process group: a background group that
-            // still has the gateway's terminal is frozen when it touches /dev/tty.
-            // SAFETY: setsid is async-signal-safe and touches no memory.
-            unsafe {
-                cmd.pre_exec(|| match libc::setsid() {
-                    -1 => Err(std::io::Error::last_os_error()),
-                    _ => Ok(()),
-                });
-            }
+            own_session(&mut cmd);
             cmd
         };
         cmd.current_dir(cwd)

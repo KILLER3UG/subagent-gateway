@@ -28,10 +28,11 @@ fn to_wire(messages: &[Message]) -> (Option<String>, Vec<Value>) {
     for message in messages {
         match message {
             Message::System { content } => system.push(content.clone()),
-            Message::User { content } => push_part(&mut contents, "user", json!({ "text": content })),
+            Message::User { content, .. } => push_part(&mut contents, "user", json!({ "text": content })),
             Message::Assistant {
                 content,
                 tool_calls,
+                ..
             } => {
                 if !content.is_empty() {
                     push_part(&mut contents, "model", json!({ "text": content }));
@@ -103,6 +104,7 @@ impl ProtocolAdapter for Gemini {
         let data = post_json(&url, &headers, &body, provider.timeout()).await?;
 
         let mut text = String::new();
+        let mut thinking = String::new();
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let Some(candidates) = data.get("candidates").and_then(Value::as_array) else {
             let reason = data
@@ -131,7 +133,12 @@ impl ProtocolAdapter for Gemini {
         {
             for part in parts {
                 if let Some(chunk) = part.get("text").and_then(Value::as_str) {
-                    text.push_str(chunk);
+                    // Thought parts are not part of the answer.
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        thinking.push_str(chunk);
+                    } else {
+                        text.push_str(chunk);
+                    }
                 }
                 if let Some(call) = part.get("functionCall") {
                     // Gemini function calls carry no id; synthesize a unique one across turns & restarts.
@@ -150,6 +157,7 @@ impl ProtocolAdapter for Gemini {
         }
         Ok(ModelReply {
             text,
+            thinking,
             tool_calls,
             usage: data.get("usageMetadata").cloned(),
         })

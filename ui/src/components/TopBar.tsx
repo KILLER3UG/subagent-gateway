@@ -7,7 +7,8 @@ interface Props {
   title: ReactNode;
   connection: Connection;
   sidebarOpen: boolean;
-  onToggleSidebar: () => void;
+  /** Left out where the page has no sidebar. */
+  onToggleSidebar?: () => void;
   onRefresh: () => void;
 }
 
@@ -21,16 +22,18 @@ export default function TopBar({ title, connection, sidebarOpen, onToggleSidebar
   const toggle = sidebarOpen ? "Hide sidebar" : "Show sidebar";
   return (
     <header className="topbar">
-      <button
-        className="icon-btn"
-        onClick={onToggleSidebar}
-        title={toggle}
-        aria-label={toggle}
-        aria-expanded={sidebarOpen}
-        aria-controls="sidebar"
-      >
-        <SidebarIcon />
-      </button>
+      {onToggleSidebar && (
+        <button
+          className="icon-btn"
+          onClick={onToggleSidebar}
+          title={toggle}
+          aria-label={toggle}
+          aria-expanded={sidebarOpen}
+          aria-controls="sidebar"
+        >
+          <SidebarIcon />
+        </button>
+      )}
       <h1 className="topbar-title">{title}</h1>
       <span className={`connection connection-${connection}`} role="status">
         {CONNECTION_TEXT[connection]}

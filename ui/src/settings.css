@@ -12,26 +12,6 @@
   color: var(--text);
 }
 
-.st-back {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 10px;
-  margin-bottom: 10px;
-  border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-2);
-  font: inherit;
-  font-size: 13.5px;
-  cursor: pointer;
-}
-.st-back:hover {
-  background: var(--raise);
-  color: var(--text);
-}
-
 /* page */
 .st-content {
   padding: 8px 28px 56px;
@@ -44,9 +24,8 @@
   gap: 28px;
 }
 .st-head h1 {
-  margin: 12px 0 8px;
-  font: 600 24px/1.3 var(--display);
-  color: var(--text);
+  margin: 4px 0 8px;
+  font: 600 22px/1.3 var(--display);
 }
 .st-head p {
   margin: 0;
@@ -86,8 +65,7 @@
   color: var(--text-2);
 }
 .st-mono-muted {
-  font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: 12.5px;
   color: var(--muted);
   font-weight: 400;
 }
@@ -104,40 +82,35 @@
   gap: 7px;
   height: 32px;
   padding: 0 12px;
+  border: 1px solid transparent;
   border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--raise);
+  background: var(--raise-2);
   color: var(--text);
-  font: inherit;
   font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.12s, border-color 0.12s;
+  transition: background 0.12s;
 }
 .st-btn:hover:not(:disabled) {
-  background: var(--raise-2);
-  border-color: var(--line-strong);
+  background: var(--line-strong);
 }
 .st-btn:disabled {
   opacity: 0.45;
   cursor: default;
 }
 .st-btn-primary {
-  background: var(--text);
-  border-color: var(--text);
-  color: var(--bg);
+  background: var(--brand);
+  color: var(--on-brand);
 }
 .st-btn-primary:hover:not(:disabled) {
-  background: var(--text);
-  border-color: var(--text);
+  background: var(--brand-hover);
 }
 .st-btn-ghost {
-  border-color: transparent;
-  background: transparent;
+  background: none;
   color: var(--text-2);
 }
 .st-btn-ghost:hover:not(:disabled) {
+  background: var(--raise-2);
   color: var(--text);
 }
 .st-btn-danger {
@@ -202,28 +175,25 @@
   align-items: center;
   height: 20px;
   padding: 0 7px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  font-family: var(--mono);
-  font-size: 11px;
-  font-weight: 400;
+  border-radius: var(--r-s);
+  background: var(--raise-2);
   color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 400;
   white-space: nowrap;
 }
 .st-tag-warn {
-  border-color: var(--wait-line);
   color: var(--wait);
 }
 .st-tag-off {
-  border-color: var(--line-strong);
   color: var(--muted);
 }
 .st-dot {
+  flex: none;
   width: 8px;
   height: 8px;
-  flex: none;
-  border-radius: 50%;
   background: var(--muted);
+  rotate: 45deg;
 }
 .st-dot.ok {
   background: var(--good);
@@ -237,21 +207,19 @@
 
 /* provider list */
 .st-list {
-  list-style: none;
+  overflow: hidden;
   margin: 0;
   padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  list-style: none;
+  border-radius: var(--r-l);
+  background: var(--raise);
 }
 .st-prov {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 14px 14px 14px 18px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--raise);
+  padding: 13px 14px 13px 18px;
+  border-bottom: 1px solid var(--line);
 }
 .st-prov-main {
   flex: 1;
@@ -272,10 +240,9 @@
   color: var(--text);
 }
 .st-prov-meta {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--muted);
   overflow: hidden;
+  color: var(--muted);
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -291,30 +258,25 @@
   justify-content: flex-end;
 }
 .st-add {
-  width: 100%;
-  height: 52px;
   display: flex;
   align-items: center;
-  justify-content: center;
   gap: 8px;
-  border-radius: 12px;
-  border: 1px dashed var(--line-strong);
-  background: transparent;
-  color: var(--text);
-  font: inherit;
+  width: 100%;
+  height: 48px;
+  padding: 0 18px;
+  border-radius: var(--r-l);
+  background: var(--raise);
+  color: var(--working);
   font-size: 13.5px;
   font-weight: 500;
-  cursor: pointer;
 }
 .st-add:hover {
-  background: var(--raise);
-  border-color: var(--line-strong);
+  background: var(--raise-2);
 }
 
 /* cards */
 .st-card {
-  border-radius: 12px;
-  border: 1px solid var(--line);
+  border-radius: var(--r-l);
   background: var(--raise);
   padding: 18px 20px;
   display: flex;
@@ -378,7 +340,6 @@
   border-radius: 10px;
   font-size: 13px;
   line-height: 1.5;
-  border: 1px solid var(--line);
   background: var(--raise);
   color: var(--text-2);
   overflow-wrap: anywhere;
@@ -392,10 +353,12 @@
   background: currentColor;
 }
 .st-banner.good {
+  background: var(--good-bg);
   border-color: var(--good-line);
   color: var(--good);
 }
 .st-banner.bad {
+  background: var(--bad-bg);
   border-color: var(--bad-line);
   color: var(--bad);
 }
@@ -416,7 +379,7 @@
   background: var(--raise-2);
   color: var(--text);
   font-size: 13px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow);
   animation: st-rise 0.16s ease-out;
 }
 @keyframes st-rise {
@@ -507,14 +470,15 @@
   align-items: flex-start;
   gap: 4px;
   padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
+  border-radius: var(--r-l);
   background: var(--raise);
   color: var(--text);
   font: inherit;
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.12s, background 0.12s;
+  transition:
+    border-color 0.12s,
+    background 0.12s;
 }
 .st-preset:hover {
   border-color: var(--line-strong);
@@ -576,7 +540,7 @@
   min-width: 0;
   padding: 0 12px;
   border-radius: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   background: var(--sunk);
   color: var(--text);
   font: inherit;
@@ -650,7 +614,6 @@
 .st-seg-note {
   font-size: 10.5px;
   color: var(--good);
-  opacity: 0.8;
 }
 .st-advanced summary {
   cursor: pointer;
@@ -745,8 +708,7 @@
   list-style: none;
   margin: 0;
   padding: 0;
-  border-radius: 12px;
-  border: 1px solid var(--line);
+  border-radius: var(--r-l);
   background: var(--raise);
 }
 .st-setting {
@@ -785,7 +747,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-family: var(--mono);
   font-size: 12px;
   color: var(--muted);
 }
@@ -793,7 +754,6 @@
   width: 96px;
   height: 32px;
   text-align: right;
-  font-family: var(--mono);
   font-size: 12.5px;
 }
 .st-num input:disabled {
@@ -808,7 +768,9 @@
   border: 1px solid var(--line-strong);
   background: var(--raise-2);
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
+  transition:
+    background 0.15s,
+    border-color 0.15s;
 }
 .st-switch span {
   position: absolute;
@@ -818,15 +780,17 @@
   height: 16px;
   border-radius: 50%;
   background: var(--text-2);
-  transition: transform 0.15s, background 0.15s;
+  transition:
+    transform 0.15s,
+    background 0.15s;
 }
 .st-switch.on {
-  background: var(--text);
-  border-color: var(--text);
+  border-color: var(--brand);
+  background: var(--brand);
 }
 .st-switch.on span {
   transform: translateX(16px);
-  background: var(--raise);
+  background: var(--on-brand);
 }
 .st-switch:disabled {
   opacity: 0.45;
@@ -838,8 +802,7 @@
   gap: 10px 16px;
   margin: 0;
   padding: 16px 18px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
+  border-radius: var(--r-l);
   background: var(--raise);
   font-size: 13px;
 }
@@ -858,8 +821,7 @@
 
 /* snippets */
 .st-snippet {
-  border-radius: 12px;
-  border: 1px solid var(--line);
+  border-radius: var(--r-l);
   background: var(--sunk);
   overflow: hidden;
 }
@@ -892,7 +854,7 @@
   display: grid;
   place-items: center;
   padding: 24px;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--shade);
   backdrop-filter: blur(2px);
 }
 .st-modal {
@@ -900,10 +862,9 @@
   max-height: min(760px, calc(100vh - 48px));
   display: flex;
   flex-direction: column;
-  border-radius: 14px;
-  border: 1px solid var(--line);
+  border-radius: var(--r-l);
   background: var(--raise);
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  box-shadow: var(--shadow);
 }
 .st-modal-head {
   display: flex;
@@ -985,7 +946,7 @@
 .st-picker-row input {
   width: 16px;
   height: 16px;
-  accent-color: var(--text);
+  accent-color: var(--brand);
   cursor: pointer;
 }
 .st-picker-id {

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::dto::{Decision, JobRequest, MessageRequest, ReviewRequest};
 use crate::error::{AppError, AppResult};
-use crate::jobs::{cancel_job, continue_job, review_job, submit_job};
+use crate::jobs::{cancel_job, continue_job, interrupt_job, review_job, submit_job};
 use crate::review::{concerns, stray_files, Report};
 use crate::state::AppState;
 use crate::store::{JobEvent, JobRow, ReviewRound};
@@ -112,7 +112,15 @@ pub async fn continue_one(
     Path(id): Path<String>,
     Json(body): Json<MessageRequest>,
 ) -> AppResult<(StatusCode, Json<JobRow>)> {
-    continue_job(&state, &id, &body.message).await?;
+    let from = body.from.as_deref().map(str::trim).filter(|from| !from.is_empty());
+    if from.is_some_and(|from| from.len() > 40) {
+        return Err(AppError::BadRequest("from is at most 40 characters".into()));
+    }
+    if body.interrupt {
+        interrupt_job(&state, &id, &body.message, from).await?;
+    } else {
+        continue_job(&state, &id, &body.message, from).await?;
+    }
     let job = state
         .store
         .get_job(&id)?
@@ -225,7 +233,7 @@ pub async fn decide_review(
     if body.retry {
         let note = body.note.unwrap_or_default();
         let message = format!("Your work was reviewed and rejected. Fix this:\n{note}");
-        continue_job(&state, &id, &message).await?;
+        continue_job(&state, &id, &message, Some("review")).await?;
     }
     let job = state
         .store

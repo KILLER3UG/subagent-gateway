@@ -442,7 +442,10 @@ Tools a subagent can have: `read_file`, `list_dir`, `search_files`, `write_file`
 `web_fetch`, and `run_command` when shell is on.
 
 Other calls: `POST /jobs/<id>/messages` `{{"message": "..."}}` continues a finished job with its
-memory; `POST /jobs/<id>/cancel` stops one; `GET /jobs?status=running` lists jobs;
+memory; add `"interrupt": true` to redirect a queued or running one: it drops its current step and goes
+on with your message in the same run (MCP: `continue_job` with `interrupt`, CLI: `subagent send <id>
+--interrupt "..."`). If the result has `goal_changed_by_user`, a person changed the goal in the
+dashboard: review the work against that newer goal; `POST /jobs/<id>/cancel` stops one; `GET /jobs?status=running` lists jobs;
 `GET /jobs/<id>/events` streams live events (server-sent events).
 
 ### Giving a subagent skills

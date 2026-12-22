@@ -27,8 +27,8 @@ async fn shutdown_signal(state: AppState) {
     }
     tracing::info!("shutdown signal received, cancelling active jobs");
     if let Ok(running) = state.running.lock() {
-        for flag in running.values() {
-            flag.store(true, Ordering::Relaxed);
+        for run in running.values() {
+            run.cancel.store(true, Ordering::Relaxed);
         }
     }
 }

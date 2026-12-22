@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::Semaphore;
 
+use crate::agent::inbox::Inbox;
 use crate::agent::tools::FileClaims;
 use crate::config::Settings;
 use crate::events::EventBus;
@@ -12,6 +13,13 @@ use crate::prefs::{Prefs, Tunables};
 use crate::providers::ProviderRegistry;
 use crate::skills::SkillLibrary;
 use crate::store::JobStore;
+
+/// How the rest of the gateway reaches a job while it is queued or running.
+#[derive(Clone, Default)]
+pub struct RunHandle {
+    pub cancel: Arc<AtomicBool>,
+    pub inbox: Arc<Inbox>,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -24,7 +32,7 @@ pub struct AppState {
     pub skills: Arc<SkillLibrary>,
     pub bus: EventBus,
     pub semaphore: Arc<Semaphore>,
-    pub running: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub running: Arc<Mutex<HashMap<String, RunHandle>>>,
     /// Files each running job has written, so two jobs never edit one file at once.
     pub claims: FileClaims,
 }

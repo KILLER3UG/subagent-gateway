@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use walkdir::WalkDir;
 
+use crate::agent::{INTERRUPTED, SKIPPED};
 use crate::messages::Message;
 
 /// Directories never fingerprinted. Reports list the ones present, so a
@@ -420,7 +421,8 @@ fn commands(messages: &[Message]) -> Vec<CommandRun> {
             Message::Assistant { tool_calls, .. } => waiting.extend(tool_calls),
             Message::Tool { content, .. } => {
                 let Some(call) = waiting.pop_front() else { continue };
-                if call.name != "run_command" {
+                let cut_short = content == INTERRUPTED || content == SKIPPED;
+                if call.name != "run_command" || cut_short {
                     continue;
                 }
                 let arg = |key: &str| call.arguments.get(key).and_then(|v| v.as_str());

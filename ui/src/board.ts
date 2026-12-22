@@ -41,7 +41,7 @@ export function routeHash(route: Route): string {
 
 /* ---------------------------------------------------------------- groups */
 
-/** What a job needs from the user right now. Every job is in exactly one group. */
+/** Who holds a job right now: the subagent, the main agent that reviews it, or nobody. */
 export type Group = "working" | "review" | "finished";
 export type JobFilter = "all" | Group | "failed" | "cancelled";
 export type JobState =
@@ -86,7 +86,7 @@ export function stateOf(job: Standing): JobState {
 export const STATE_LABEL: Record<JobState, string> = {
   queued: "Queued",
   working: "Working",
-  review: "Needs review",
+  review: "With the main agent",
   accepted: "Accepted",
   rejected: "Rejected",
   failed: "Failed",

@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { api } from "../api";
+import { copyText } from "../clipboard";
 import { PRESETS, protocolLabel, providerHealth } from "../providerKit";
 import type { GatewaySettings, ProbeResult, Provider, SettingField } from "../types";
 import ProviderEditor from "./ProviderEditor";
 import SkillsPanel from "./SkillsPanel";
-import { BookIcon, CheckIcon, ChevronLeftIcon, CopyIcon, PlugIcon, PlusIcon, ServerIcon, SlidersIcon, TrashIcon } from "./icons";
+import { BookIcon, CheckIcon, CopyIcon, PlugIcon, PlusIcon, ServerIcon, SlidersIcon, TrashIcon } from "./icons";
 
 export type SettingsSection = "providers" | "gateway" | "connect" | "skills";
 
@@ -19,19 +20,14 @@ export const SECTIONS: Array<{ id: SettingsSection; label: string; icon: () => R
 export function SettingsNav({
   section,
   onSection,
-  onBack,
   version,
 }: {
   section: SettingsSection;
   onSection: (section: SettingsSection) => void;
-  onBack: () => void;
   version: string;
 }) {
   return (
     <aside className="sidebar" id="sidebar">
-      <button className="st-back" onClick={onBack}>
-        <ChevronLeftIcon /> Back to app
-      </button>
       <div className="group-label">Settings</div>
       <nav className="nav" aria-label="Settings sections">
         {SECTIONS.map(({ id, label, icon: Icon }) => (
@@ -427,25 +423,6 @@ function SettingRow({
 }
 
 /* -------------------------------------------------------------------- connect */
-
-/** Clipboard API first; a hidden textarea where a webview refuses it. */
-async function copyText(text: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return;
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    if (!ok) throw new Error("copy refused");
-  }
-}
 
 function Snippet({ title, text, onToast }: { title: string; text: string; onToast: (m: string) => void }) {
   const [copied, setCopied] = useState(false);

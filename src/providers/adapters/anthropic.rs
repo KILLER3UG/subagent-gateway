@@ -32,7 +32,7 @@ fn to_wire(messages: &[Message]) -> (Option<String>, Vec<Value>) {
     for message in messages {
         match message {
             Message::System { content } => system.push(content.clone()),
-            Message::User { content } => push_block(
+            Message::User { content, .. } => push_block(
                 &mut wire,
                 "user",
                 json!({ "type": "text", "text": content }),
@@ -40,6 +40,7 @@ fn to_wire(messages: &[Message]) -> (Option<String>, Vec<Value>) {
             Message::Assistant {
                 content,
                 tool_calls,
+                ..
             } => {
                 if !content.is_empty() || tool_calls.is_empty() {
                     push_block(
@@ -132,6 +133,7 @@ impl ProtocolAdapter for Anthropic {
         let data = post_json(&url, &headers, &body, provider.timeout()).await?;
 
         let mut text = String::new();
+        let mut thinking = String::new();
         let mut tool_calls = Vec::new();
         if let Some(blocks) = data.get("content").and_then(Value::as_array) {
             for block in blocks {
@@ -139,6 +141,9 @@ impl ProtocolAdapter for Anthropic {
                     Some("text") => {
                         text.push_str(block.get("text").and_then(Value::as_str).unwrap_or_default())
                     }
+                    Some("thinking") => thinking.push_str(
+                        block.get("thinking").and_then(Value::as_str).unwrap_or_default(),
+                    ),
                     Some("tool_use") => tool_calls.push(ToolCall {
                         id: block
                             .get("id")
@@ -158,6 +163,7 @@ impl ProtocolAdapter for Anthropic {
         }
         Ok(ModelReply {
             text,
+            thinking,
             tool_calls,
             usage: data.get("usage").cloned(),
         })

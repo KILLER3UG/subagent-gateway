@@ -35,8 +35,14 @@ const TITLE: &str = "Subagent Gateway";
 const APP_ID: &str = "SubagentGateway.Dashboard";
 /// Tags the WM_COPYDATA a second launch sends ("SGAP").
 const COPYDATA_ROUTE: usize = 0x5347_4150;
-/// The dashboard's own background, so the window never flashes white.
-const BACKGROUND: (u8, u8, u8, u8) = (18, 23, 28, 255);
+/// The dashboard's own background (`--bg` in ui/src/styles.css), so the window
+/// never flashes the wrong colour before the page loads.
+fn background(theme: Theme) -> (u8, u8, u8, u8) {
+    match theme {
+        Theme::Light => (255, 255, 255, 255),
+        _ => (42, 46, 55, 255),
+    }
+}
 /// Right-click shows a menu only where it helps (fields, selected text); the
 /// browser's Back/Reload/Inspect menu elsewhere would give the page away.
 const CONTEXT_MENU_SCRIPT: &str = r#"document.addEventListener("contextmenu", (event) => {
@@ -146,7 +152,6 @@ fn start() -> Result<(), Exit> {
     let mut builder = WindowBuilder::new()
         .with_title(TITLE)
         .with_window_classname(&class)
-        .with_theme(Some(Theme::Dark))
         .with_min_inner_size(LogicalSize::new(760.0, 520.0))
         .with_window_icon(Some(app_icon(small)))
         .with_taskbar_icon(Some(app_icon(big)))
@@ -177,8 +182,8 @@ fn start() -> Result<(), Exit> {
     let (nav_origin, nav_proxy, popup_proxy, load_proxy) =
         (origin.clone(), proxy.clone(), proxy.clone(), proxy.clone());
     let mut view = WebViewBuilder::new_with_web_context(&mut context)
-        .with_background_color(BACKGROUND)
-        .with_theme(wry::Theme::Dark)
+        .with_background_color(background(window.theme()))
+        .with_theme(wry::Theme::Auto)
         .with_devtools(cfg!(debug_assertions))
         .with_initialization_script(CONTEXT_MENU_SCRIPT)
         .with_navigation_handler(move |url| {
@@ -458,15 +463,16 @@ fn waiting_page(origin: &str) -> String {
         .replace('>', "&gt;");
     format!(
         r##"<!doctype html><html><head><meta charset="utf-8"><title>{TITLE}</title><style>
-html,body{{height:100%;margin:0;background:#12171c;color:#e8edf1;font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;user-select:none;cursor:default}}
+:root{{color-scheme:light dark}}
+html,body{{height:100%;margin:0;background:light-dark(#fff,#2a2e37);color:light-dark(#1a2030,#eef0f5);font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;user-select:none;cursor:default}}
 main{{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center}}
 h1{{font-size:15px;font-weight:600;margin:6px 0 0}}
-p{{margin:0;color:#8b8b94;max-width:380px}}
-code{{color:#c4c4cc;font:12.5px "Cascadia Mono",Consolas,monospace}}
-svg{{animation:pulse 1.8s ease-in-out infinite}}
+p{{margin:0;color:light-dark(#5c667c,#a2abbc);max-width:380px}}
+code{{color:light-dark(#465068,#c3c9d6);font:12.5px "Cascadia Mono",Consolas,monospace}}
+svg{{color:light-dark(#2459cf,#8fb1ff);animation:pulse 1.8s ease-in-out infinite}}
 @keyframes pulse{{50%{{opacity:.4}}}}
 </style></head><body><main>
-<svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true"><path d="M20 4 36 20 20 36 4 20Z" fill="none" stroke="#93c5fd" stroke-width="3" stroke-linejoin="round"/><path d="M20 14 26 20 20 26 14 20Z" fill="#93c5fd"/></svg>
+<svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true"><path d="M20 4 36 20 20 36 4 20Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/><path d="M20 14 26 20 20 26 14 20Z" fill="currentColor"/></svg>
 <h1>Waiting for the gateway</h1>
 <p>Nothing answers at <code>{shown}</code> yet. Start it from the tray; this window connects on its own.</p>
 </main></body></html>"##

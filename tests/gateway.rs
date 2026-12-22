@@ -80,7 +80,34 @@ async fn chat_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
         .filter(|message| message["role"] == "tool")
         .map(|message| message["content"].as_str().unwrap_or("").to_string())
         .collect();
+    let last_user = messages
+        .iter()
+        .rfind(|message| message["role"] == "user")
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or("");
     match model.as_str() {
+        // Busy with the first goal (a slow reply, or a long command) until told otherwise.
+        "steerable" => {
+            if last_user.contains("new goal") {
+                return answer(&format!("did the {}", &last_user[last_user.find("new goal").unwrap()..]));
+            }
+            if first_user == "run a long command" {
+                let wait = if cfg!(windows) { "ping -n 20 127.0.0.1" } else { "sleep 20" };
+                return tool_calls(vec![
+                    ("run_command", json!({ "command": wait })),
+                    ("write_file", json!({ "path": "old-goal.txt", "content": "x" })),
+                ]);
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            return answer("did the old goal");
+        }
+        "thinker" => {
+            return Json(json!({ "choices": [{ "message": {
+                "role": "assistant", "content": "42", "reasoning_content": "six times seven"
+            } }] }))
+            .into_response();
+        }
+        "inline-thinker" => return answer("<think>\nsix times seven\n</think>\n\n42"),
         // Answers after 3s: longer than the timeout the tests set.
         "slow" => {
             bump(&format!("slow:{first_user}"));
@@ -222,6 +249,13 @@ async fn chat_handler(headers: HeaderMap, Json(body): Json<Value>) -> Response {
 async fn responses_handler(Json(body): Json<Value>) -> Response {
     let model = body["model"].as_str().unwrap_or("").to_string();
     let input = body["input"].as_array().cloned().unwrap_or_default();
+    if model == "thinker" {
+        return Json(json!({ "output": [
+            { "type": "reasoning", "summary": [{ "type": "summary_text", "text": "six times seven" }] },
+            { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "42" }] }
+        ] }))
+        .into_response();
+    }
     if model == "boom" {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -274,6 +308,12 @@ async fn responses_handler(Json(body): Json<Value>) -> Response {
 
 async fn anthropic_handler(Json(body): Json<Value>) -> Response {
     let model = body["model"].as_str().unwrap_or("").to_string();
+    if model == "thinker" {
+        return Json(json!({ "content": [
+            { "type": "thinking", "thinking": "six times seven", "signature": "x" }, { "type": "text", "text": "42" }
+        ] }))
+        .into_response();
+    }
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
     if model == "boom" {
         return (
@@ -320,6 +360,12 @@ async fn gemini_models() -> Json<Value> {
 async fn gemini_handler(Path(model_action): Path<String>, Json(body): Json<Value>) -> Response {
     let model = model_action.split(':').next().unwrap_or("").to_string();
     let contents = body["contents"].as_array().cloned().unwrap_or_default();
+    if model == "thinker" {
+        return Json(json!({ "candidates": [{ "content": { "role": "model", "parts": [
+            { "text": "six times seven", "thought": true }, { "text": "42" }
+        ] } }] }))
+        .into_response();
+    }
     if model == "boom" {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -627,7 +673,7 @@ async fn a_session_can_be_continued_multi_turn() {
     let first = run_task(&state, request("hi")).await;
     assert!(first.output.unwrap().contains("turns=1"));
 
-    subagent_gateway::jobs::continue_job(&state, &first.id, "again")
+    subagent_gateway::jobs::continue_job(&state, &first.id, "again", None)
         .await
         .unwrap();
     let second = wait_job(&state, &first.id).await;
@@ -989,7 +1035,7 @@ async fn a_review_is_decided_once_and_rejecting_needs_a_reason() {
     assert!(review_job(&state, &job.id, &key, true, None).is_err(), "already rejected");
 
     // Another attempt opens a fresh round, with evidence from that run only.
-    continue_job(&state, &job.id, "fix it").await.unwrap();
+    continue_job(&state, &job.id, "fix it", None).await.unwrap();
     let job = wait_job(&state, &job.id).await;
     assert_eq!(job.review.as_deref(), Some("pending"));
     let rounds = state.store.reviews(&job.id).unwrap();
@@ -2783,4 +2829,171 @@ async fn a_slow_request_never_undoes_a_move_it_did_not_see() {
         assert_eq!(key.as_deref(), Some("sk-for-b"), "{path}");
         assert_eq!(status, StatusCode::CONFLICT, "{path}: {text}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Thinking, and changing the goal of a running job
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn thinking_is_kept_for_people_and_never_sent_to_a_model_or_the_main_agent() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let fake_url = start_fake(make_fake_app(true, false, false, false)).await;
+    let models = ["thinker", "inline-thinker"];
+    add_provider(&state, "fake", &format!("{fake_url}/v1"), "openai_chat", &models);
+
+    for model in models {
+        let job = run_task(
+            &state,
+            JobRequest {
+                model: Some(format!("fake/{model}")),
+                ..request("think")
+            },
+        )
+        .await;
+        assert_eq!(job.output.as_deref(), Some("42"), "{model}");
+        let messages = json!(state.store.messages(&job.id).unwrap());
+        assert_eq!(messages[1]["thought"]["text"], "six times seven", "{model}");
+        assert!(messages[1]["thought"]["ms"].is_u64());
+
+        let seen = subagent_gateway::mcp::for_agent(json!({ "messages": messages }));
+        assert_eq!(seen["messages"][1]["content"], "42");
+        assert!(!seen.to_string().contains("six times seven"), "{seen}");
+        assert!(seen.get("goal_changed_by_user").is_none());
+    }
+}
+
+#[tokio::test]
+async fn every_protocol_keeps_thinking_out_of_the_answer() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let url = start_fake(make_fake_app(false, true, true, true)).await;
+    for (protocol, path) in [("openai_responses", "/v1"), ("anthropic", "/v1"), ("gemini", "/v1beta")] {
+        add_provider(&state, protocol, &format!("{url}{path}"), protocol, &["thinker"]);
+        let job = run_task(
+            &state,
+            JobRequest {
+                model: Some(format!("{protocol}/thinker")),
+                ..request("think")
+            },
+        )
+        .await;
+        assert_eq!(job.output.as_deref(), Some("42"), "{protocol}: {:?}", job.error);
+        let messages = json!(state.store.messages(&job.id).unwrap());
+        assert_eq!(messages[1]["thought"]["text"], "six times seven", "{protocol}");
+    }
+}
+
+async fn steer(task: &str) -> (AppState, TempDir, JobRow, Duration) {
+    let dir = TempDir::new().unwrap();
+    let mut state = make_state(dir.path());
+    let mut settings = (*state.settings).clone();
+    settings.secret_store = SecretBackend::Memory;
+    settings.allow_shell = true;
+    state = AppState::new(settings).unwrap();
+    let fake_url = start_fake(make_fake_app(true, false, false, false)).await;
+    add_provider(&state, "fake", &format!("{fake_url}/v1"), "openai_chat", &["steerable"]);
+    let workspace = dir.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let id = subagent_gateway::jobs::submit_job(
+        &state,
+        JobRequest {
+            model: Some("fake/steerable".into()),
+            workspace: Some(workspace.to_string_lossy().into_owned()),
+            ..request(task)
+        },
+        "test",
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let asked = Instant::now();
+    subagent_gateway::jobs::interrupt_job(&state, &id, "new goal: count files", Some("dashboard"))
+        .await
+        .unwrap();
+    let job = wait_job(&state, &id).await;
+    (state, dir, job, asked.elapsed())
+}
+
+fn statuses(state: &AppState, id: &str) -> Vec<String> {
+    let events = state.store.events(id, 0).unwrap();
+    events
+        .iter()
+        .filter(|event| event.kind == "job")
+        .filter_map(|event| event.payload["status"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_running_job_takes_a_new_goal_without_ending() {
+    let (state, _dir, job, took) = steer("think for long").await;
+    assert_eq!(job.output.as_deref(), Some("did the new goal: count files"));
+    assert!(took < Duration::from_secs(5), "waited for the old reply: {took:?}");
+    // Whoever waits for the job never sees it finished or cancelled in between.
+    assert_eq!(statuses(&state, &job.id), ["running", "done"]);
+    assert_eq!(state.store.reviews(&job.id).unwrap().len(), 1);
+
+    let seen = subagent_gateway::mcp::for_agent(json!({
+        "messages": state.store.messages(&job.id).unwrap()
+    }));
+    assert_eq!(seen["goal_changed_by_user"], json!(["new goal: count files"]));
+    // Once the main agent gives a goal of its own, the old change is history.
+    let later = json!([{ "role": "user", "content": "x", "from": "dashboard" }, { "role": "user", "content": "y", "from": "mcp" }]);
+    let seen = subagent_gateway::mcp::for_agent(json!({ "messages": later }));
+    assert!(seen.get("goal_changed_by_user").is_none(), "{seen}");
+}
+
+#[tokio::test]
+async fn a_new_goal_stops_a_running_command_and_skips_the_calls_after_it() {
+    let (state, dir, job, took) = steer("run a long command").await;
+    assert_eq!(job.output.as_deref(), Some("did the new goal: count files"));
+    assert!(took < Duration::from_secs(8), "waited for the command: {took:?}");
+    assert!(!dir.path().join("ws/old-goal.txt").exists());
+    // Every tool call still has its result, or the next model call is refused.
+    let messages = json!(state.store.messages(&job.id).unwrap());
+    let roles: Vec<&str> = messages.as_array().unwrap().iter().filter_map(|m| m["role"].as_str()).collect();
+    assert_eq!(roles, ["user", "assistant", "tool", "tool", "user", "assistant"]);
+    // The command was stopped, not failed: no red flag for the main agent.
+    let report = &state.store.reviews(&job.id).unwrap()[0].report;
+    assert_eq!(subagent_gateway::review::concerns(report, &[]), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn an_interrupt_continues_a_finished_job_and_a_plain_message_still_refuses_a_running_one() {
+    let (state, _dir, job, _) = steer("think for long").await;
+    use subagent_gateway::jobs::{continue_job, interrupt_job};
+    interrupt_job(&state, &job.id, "new goal: again", None).await.unwrap();
+    let error = continue_job(&state, &job.id, "me too", None).await;
+    let job = wait_job(&state, &job.id).await;
+    assert_eq!(job.output.as_deref(), Some("did the new goal: again"));
+    assert!(error.unwrap_err().to_string().contains("still running"));
+}
+
+#[tokio::test]
+async fn two_messages_to_a_finished_job_both_reach_it() {
+    let (state, _dir, job, _) = steer("think for long").await;
+    use subagent_gateway::jobs::interrupt_job;
+    let (one, two) = tokio::join!(
+        interrupt_job(&state, &job.id, "new goal: one", None),
+        interrupt_job(&state, &job.id, "new goal: two", None),
+    );
+    one.unwrap();
+    two.unwrap();
+    wait_job(&state, &job.id).await;
+    let transcript = json!(state.store.messages(&job.id).unwrap()).to_string();
+    assert!(transcript.contains("new goal: one") && transcript.contains("new goal: two"));
+}
+
+#[tokio::test]
+async fn a_note_is_read_by_the_run_or_refused_never_lost() {
+    use subagent_gateway::agent::inbox::{Inbox, Note};
+    let note = || Note { text: "go left".into(), from: None };
+    let inbox = Inbox::default();
+    assert!(inbox.push(note()));
+    assert!(!inbox.close_if_empty(), "a waiting note keeps the run going");
+    inbox.arrived().await;
+    assert_eq!(inbox.take(), [note()]);
+    assert!(inbox.close_if_empty());
+    assert!(!inbox.push(note()), "nobody would read it");
 }

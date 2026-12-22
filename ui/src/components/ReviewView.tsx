@@ -11,6 +11,7 @@ import type {
   ReviewRound,
   ReviewSummary,
 } from "../types";
+import { commandOutput } from "../transcript";
 import DiffView, { diffStats } from "./DiffView";
 import { ChevronRightIcon } from "./icons";
 import StateIcon, { StateText } from "./StateIcon";
@@ -153,7 +154,7 @@ function CommandRow({ run }: { run: CommandRun }) {
           <ChevronRightIcon />
         </span>
       </button>
-      {open && <pre className="rv-cmd-out">{run.output.trim() || "(no output)"}</pre>}
+      {open && <pre className="rv-cmd-out">{commandOutput(run.output).body.trim() || "(no output)"}</pre>}
     </li>
   );
 }
@@ -308,8 +309,10 @@ function VerdictDock({ jobId, onDecided }: { jobId: string; onDecided: (message:
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
 
   useEffect(() => {
+    setOpen(false);
     setKey("");
     setNote("");
     setError(null);
@@ -339,10 +342,20 @@ function VerdictDock({ jobId, onDecided }: { jobId: string; onDecided: (message:
   const noKey = key.trim() === "";
   const noNote = note.trim() === "";
   const hint = noKey
-    ? "Paste the review key to decide. It was given to whoever started this run."
+    ? "Paste the review key to decide. Only the agent that started this run was given it."
     : noNote
       ? "Ready to accept. Add a note if you want to reject."
       : "Your note is saved with the decision.";
+  if (!open) {
+    return (
+      <div className="rv-dock rv-dock-closed">
+        <p>The main agent decides on this run.</p>
+        <button className="st-btn" onClick={() => setOpen(true)}>
+          Decide yourself
+        </button>
+      </div>
+    );
+  }
   return (
     <form className="rv-dock" onSubmit={(event) => event.preventDefault()}>
       <label className="rv-field rv-field-note">
@@ -456,13 +469,13 @@ export default function ReviewView({ selected, onSelect, summaries, active, now,
 
   return (
     <div className="rv">
-      <aside className="rv-queue" aria-label="Review queue">
+      <aside className="rv-queue" aria-label="Results">
         <div className="rv-queue-scroll">
           <h2 className="rv-qtitle">
-            Needs review <span className="rv-count">{pending.length}</span>
+            With the main agent <span className="rv-count">{pending.length}</span>
           </h2>
           {pending.length === 0 ? (
-            <p className="rv-qempty">Nothing is waiting. Finished runs stay here until someone accepts or rejects them.</p>
+            <p className="rv-qempty">Nothing is waiting. Finished runs stay here until the main agent accepts them or sends them back.</p>
           ) : (
             <ul className="rv-qlist">
               {pending.map((summary) => (
@@ -515,8 +528,8 @@ export default function ReviewView({ selected, onSelect, summaries, active, now,
       <section className="rv-report" aria-label="Report">
         {!job || !current ? (
           <div className="rv-blank">
-            <h2>Nothing to review</h2>
-            <p>When a subagent finishes, its changed files, commands and red flags show up here for you to check.</p>
+            <h2>No results yet</h2>
+            <p>When a subagent finishes, its changed files, commands and red flags show up here. The main agent checks them and decides.</p>
           </div>
         ) : (
           <>

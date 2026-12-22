@@ -121,11 +121,12 @@ export const api = {
     if (!response.ok) throw await failure(response);
     return response.json();
   },
+  /** Continues a finished job, or interrupts a running one and gives it this message. */
   continueJob: async (id: string, message: string): Promise<unknown> => {
     const response = await fetch(`/jobs/${encodeURIComponent(id)}/messages`, {
       method: "POST",
       headers: { ...headers(), "Content-Type": "application/json" },
-      body: JSON.stringify({ message }),
+      body: JSON.stringify({ message, interrupt: true, from: "dashboard" }),
     });
     if (!response.ok) {
       throw await failure(response);

@@ -15,10 +15,11 @@ fn to_input(messages: &[Message]) -> (Option<String>, Vec<Value>) {
     for message in messages {
         match message {
             Message::System { content } => instructions.push(content.clone()),
-            Message::User { content } => items.push(json!({ "role": "user", "content": content })),
+            Message::User { content, .. } => items.push(json!({ "role": "user", "content": content })),
             Message::Assistant {
                 content,
                 tool_calls,
+                ..
             } => {
                 if !content.is_empty() {
                     items.push(json!({ "role": "assistant", "content": content }));
@@ -107,6 +108,7 @@ impl ProtocolAdapter for OpenAiResponses {
         };
 
         let mut text = String::new();
+        let mut thinking: Vec<&str> = Vec::new();
         let mut tool_calls = Vec::new();
         for item in output {
                 match item.get("type").and_then(Value::as_str) {
@@ -122,6 +124,17 @@ impl ProtocolAdapter for OpenAiResponses {
                                     );
                                 }
                             }
+                        }
+                    }
+                    Some("reasoning") => {
+                        for key in ["summary", "content"] {
+                            let parts = item.get(key).and_then(Value::as_array);
+                            thinking.extend(
+                                parts
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|part| part.get("text").and_then(Value::as_str)),
+                            );
                         }
                     }
                     Some("function_call") => tool_calls.push(ToolCall {
@@ -143,6 +156,7 @@ impl ProtocolAdapter for OpenAiResponses {
             }
         Ok(ModelReply {
             text,
+            thinking: thinking.join("\n\n"),
             tool_calls,
             usage: data.get("usage").cloned(),
         })

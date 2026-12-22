@@ -7,6 +7,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::agent::inbox::{Inbox, Note};
 use crate::agent::tools::{build_tools, select_tools, ToolContext, WriteLog};
 use crate::agent::{run_subagent, RetryPolicy, RunResult};
 use crate::dto::JobRequest;
@@ -19,7 +20,7 @@ use crate::review::{build_report, snapshot_async, RunEvidence, Snapshot};
 use crate::skills::{
     check_cli_skills, prompt_section, resolve, JobSkill, LoadSkill, LOAD_SKILL_TOOL,
 };
-use crate::state::AppState;
+use crate::state::{AppState, RunHandle};
 
 struct JobParams {
     job_id: String,
@@ -32,7 +33,7 @@ struct JobParams {
     timeout_s: Option<f64>,
     first_user_message: Option<String>,
     skills: Vec<JobSkill>,
-    cancel: Arc<AtomicBool>,
+    handle: RunHandle,
 }
 
 /// The provider and model for a job, with the key read once: the job keeps the
@@ -101,12 +102,12 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         _ => Some(request.task.clone()),
     };
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = RunHandle::default();
     state
         .running
         .lock()
         .unwrap()
-        .insert(job_id.clone(), cancel.clone());
+        .insert(job_id.clone(), handle.clone());
     warn_about_shared_workspace(state, &job_id, &workspace)?;
 
     let params = JobParams {
@@ -120,7 +121,7 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         timeout_s,
         first_user_message,
         skills,
-        cancel,
+        handle,
     };
     let state = state.clone();
     tokio::spawn(async move {
@@ -129,7 +130,89 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
     Ok(job_id)
 }
 
-pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppResult<()> {
+/// Redirect a job. A queued or running one drops its current step, reads the
+/// message and goes on in the same run; a finished one starts a follow-up run.
+pub async fn interrupt_job(
+    state: &AppState,
+    job_id: &str,
+    message: &str,
+    from: Option<&str>,
+) -> AppResult<()> {
+    if message.trim().is_empty() {
+        return Err(AppError::BadRequest("message cannot be empty".into()));
+    }
+    let deadline = std::time::Instant::now() + INTERRUPT_WAIT;
+    loop {
+        let run = {
+            let running = state.running.lock().unwrap_or_else(|e| e.into_inner());
+            running.get(job_id).cloned()
+        };
+        // A run that is stopping or already ending will not read it: wait for
+        // the end, then continue the job as usual.
+        if run.is_some_and(|run| {
+            !run.cancel.load(Ordering::Relaxed)
+                && run.inbox.push(Note {
+                    text: message.to_string(),
+                    from: from.map(str::to_string),
+                })
+        }) {
+            return Ok(());
+        }
+        let job = state
+            .store
+            .get_job(job_id)?
+            .ok_or_else(|| AppError::NotFound(format!("unknown job: {job_id}")))?;
+        if !matches!(job.status.as_str(), "queued" | "running") {
+            if try_continue(state, job_id, message, from).await? {
+                return Ok(());
+            }
+            // Someone else continued it first: reach that run instead.
+            continue;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::Conflict(
+                "the job is still stopping; send the message again in a moment".into(),
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// How long `interrupt_job` waits for a run that is already ending.
+const INTERRUPT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The run reads nothing more. Notes it never got to stay in the transcript.
+fn end_inbox(state: &AppState, job_id: &str, inbox: &Inbox) {
+    for note in inbox.close() {
+        let _ = state.store.add_message(
+            job_id,
+            &Message::User {
+                content: note.text,
+                from: note.from,
+            },
+        );
+    }
+}
+
+pub async fn continue_job(
+    state: &AppState,
+    job_id: &str,
+    message: &str,
+    from: Option<&str>,
+) -> AppResult<()> {
+    if try_continue(state, job_id, message, from).await? {
+        return Ok(());
+    }
+    Err(AppError::BadRequest("job is still running".into()))
+}
+
+/// False when the job is queued or running already.
+async fn try_continue(
+    state: &AppState,
+    job_id: &str,
+    message: &str,
+    from: Option<&str>,
+) -> AppResult<bool> {
     if message.trim().is_empty() {
         return Err(AppError::BadRequest("message cannot be empty".into()));
     }
@@ -143,12 +226,13 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
     // Atomically transition from terminal -> running so two concurrent
     // continue calls can never spawn duplicate runs for the same job.
     if !state.store.try_mark_running(job_id)? {
-        return Err(AppError::BadRequest("job is still running".into()));
+        return Ok(false);
     }
     if let Err(error) = state.store.add_message(
         job_id,
         &Message::User {
             content: message.to_string(),
+            from: from.map(str::to_string),
         },
     ) {
         let _ = state.store.finish(
@@ -169,12 +253,12 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
         .max_turns
         .unwrap_or(state.tunables().default_max_turns as i64)
         .max(1) as u32;
-    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = RunHandle::default();
     state
         .running
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(job_id.to_string(), cancel.clone());
+        .insert(job_id.to_string(), handle.clone());
     // Re-canonicalize so data_dir comparisons match verbatim paths on Windows.
     let workspace = PathBuf::from(&job.workspace)
         .canonicalize()
@@ -192,19 +276,19 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
         timeout_s: job.timeout_s,
         first_user_message: None,
         skills,
-        cancel,
+        handle,
     };
     let state = state.clone();
     tokio::spawn(async move {
         run_job(state, params).await;
     });
-    Ok(())
+    Ok(true)
 }
 
 pub fn cancel_job(state: &AppState, job_id: &str) -> bool {
     match state.running.lock().unwrap().get(job_id) {
-        Some(flag) => {
-            flag.store(true, Ordering::Relaxed);
+        Some(run) => {
+            run.cancel.store(true, Ordering::Relaxed);
             true
         }
         None => false,
@@ -288,7 +372,7 @@ fn prepare_workspace(state: &AppState, requested: Option<&str>, job_id: &str) ->
 
 fn remove_running_if_same(state: &AppState, job_id: &str, cancel: &Arc<AtomicBool>) {
     let mut running = state.running.lock().unwrap_or_else(|e| e.into_inner());
-    if running.get(job_id).is_some_and(|current| Arc::ptr_eq(current, cancel)) {
+    if running.get(job_id).is_some_and(|current| Arc::ptr_eq(&current.cancel, cancel)) {
         running.remove(job_id);
     }
 }
@@ -314,7 +398,7 @@ async fn run_job(state: AppState, params: JobParams) {
         timeout_s,
         first_user_message,
         skills,
-        cancel,
+        handle: RunHandle { cancel, inbox },
     } = params;
 
     // Jobs beyond the parallelism cap stay queued here, waking immediately if cancelled.
@@ -330,6 +414,7 @@ async fn run_job(state: AppState, params: JobParams) {
     };
 
     let Some(permit) = permit else {
+        end_inbox(&state, &job_id, &inbox);
         remove_running_if_same(&state, &job_id, &cancel);
         let _ = state
             .store
@@ -339,6 +424,7 @@ async fn run_job(state: AppState, params: JobParams) {
     };
 
     if cancel.load(Ordering::Relaxed) {
+        end_inbox(&state, &job_id, &inbox);
         remove_running_if_same(&state, &job_id, &cancel);
         let _ = state
             .store
@@ -351,7 +437,7 @@ async fn run_job(state: AppState, params: JobParams) {
     if let Some(text) = first_user_message {
         let _ = state.store.add_message(
             &job_id,
-            &Message::User { content: text },
+            &Message::User { content: text, from: None },
         );
     }
     let _ = state.store.mark_running(&job_id);
@@ -381,8 +467,10 @@ async fn run_job(state: AppState, params: JobParams) {
         &skills,
         &writes,
         cancel.clone(),
+        &inbox,
     )
     .await;
+    end_inbox(&state, &job_id, &inbox);
     let was_cancelled = cancel.load(Ordering::Relaxed);
     writes.release();
 
@@ -540,6 +628,7 @@ async fn execute_job(
     skills: &[JobSkill],
     writes: &WriteLog,
     cancel: Arc<AtomicBool>,
+    inbox: &Inbox,
 ) -> AppResult<RunResult> {
     // Resolve the wire protocol lazily and cache it on the provider.
     let mut provider = provider.clone();
@@ -639,7 +728,7 @@ async fn execute_job(
     // External programs get a plain path: not all of them accept the `\\?\` form.
     let cwd = PathBuf::from(strip_verbatim(&workspace.to_string_lossy()));
     Ok(run_subagent(
-        &provider, model, messages, &tools, &cwd, max_turns, &retry, &cancel, emit_cb, persist,
+        &provider, model, messages, &tools, &cwd, max_turns, &retry, &cancel, inbox, emit_cb, persist,
     )
     .await)
 }

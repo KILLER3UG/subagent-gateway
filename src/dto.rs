@@ -107,4 +107,11 @@ pub struct ReviewRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessageRequest {
     pub message: String,
+    /// Also reach a job that is still running: it drops its current step and
+    /// goes on with this message. Without it, a running job answers 400.
+    #[serde(default)]
+    pub interrupt: bool,
+    /// Who sent it (`dashboard`, `mcp`, `cli`), shown in the transcript.
+    #[serde(default)]
+    pub from: Option<String>,
 }

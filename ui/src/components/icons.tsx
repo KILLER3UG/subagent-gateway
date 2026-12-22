@@ -135,3 +135,34 @@ export const ArrowUpIcon = () => (
     <path d="M8 13V3M3.8 7.2 8 3l4.2 4.2" />
   </Icon>
 );
+export const FileIcon = () => (
+  <Icon>
+    <path d="M9 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6L9 2ZM9 2v4h4" />
+  </Icon>
+);
+export const PencilIcon = () => (
+  <Icon>
+    <path d="m10.5 3 2.5 2.5L5.5 13H3v-2.5L10.5 3ZM9 4.5 11.5 7" />
+  </Icon>
+);
+export const TerminalIcon = () => (
+  <Icon>
+    <path d="m3 4.5 3.5 3.5L3 11.5M8.5 12H13" />
+  </Icon>
+);
+export const FolderIcon = () => (
+  <Icon>
+    <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3H6l1.5 2h5A1.5 1.5 0 0 1 14 6.5v5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" />
+  </Icon>
+);
+export const GlobeIcon = () => (
+  <Icon>
+    <circle cx="8" cy="8" r="6" />
+    <path d="M2 8h12M8 2c2 2 2.5 4 2.5 6S10 12 8 14c-2-2-2.5-4-2.5-6S6 4 8 2Z" />
+  </Icon>
+);
+export const ToolIcon = () => (
+  <Icon>
+    <path d="M8 3v10M3.7 5.5l8.6 5M12.3 5.5l-8.6 5" />
+  </Icon>
+);

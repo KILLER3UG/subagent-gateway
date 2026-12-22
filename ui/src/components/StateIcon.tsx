@@ -3,25 +3,36 @@ import type { JobState } from "../board";
 import { STATE_LABEL } from "../board";
 
 // Each state has its own shape, so it reads without the colour.
+const DIAMOND = "M8 1.8 14.2 8 8 14.2 1.8 8Z";
 const SHAPES: Record<JobState, ReactNode> = {
-  queued: <circle cx="8" cy="8" r="5.5" strokeDasharray="2.2 2.4" />,
+  queued: <path d={DIAMOND} pathLength={48} strokeDasharray="3 3" />,
   working: (
     <>
-      <circle cx="8" cy="8" r="5.5" opacity="0.28" />
-      <path className="state-sweep" d="M8 2.5A5.5 5.5 0 0 1 13.5 8" />
+      <path d={DIAMOND} opacity="0.3" />
+      <path className="state-run" d={DIAMOND} pathLength={100} strokeDasharray="28 72" />
     </>
   ),
   review: (
     <>
-      <circle cx="8" cy="8" r="5.5" />
-      <circle cx="8" cy="8" r="2.4" fill="currentColor" stroke="none" />
+      <path d={DIAMOND} />
+      <path d="M8 5 11 8 8 11 5 8Z" fill="currentColor" stroke="none" />
     </>
   ),
   accepted: <path d="m3 8.6 3.3 3.3L13 4.6" />,
   rejected: <path d="m4 4 8 8M12 4l-8 8" />,
-  failed: <path d="M8 2.2 14.3 13H1.7L8 2.2ZM8 6.6v2.8M8 11.2v.1" />,
-  cancelled: <path d="M3.5 8h9" />,
-  done: <circle cx="8" cy="8" r="5.5" />,
+  failed: (
+    <>
+      <path d={DIAMOND} />
+      <path d="M8 5.2v3.2M8 10.8v.1" />
+    </>
+  ),
+  cancelled: (
+    <>
+      <path d={DIAMOND} />
+      <path d="M6 8h4" />
+    </>
+  ),
+  done: <path d={DIAMOND} />,
 };
 
 export default function StateIcon({ state }: { state: JobState }) {

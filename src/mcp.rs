@@ -84,6 +84,7 @@ impl GatewayClient {
             let job = self
                 .call(reqwest::Method::GET, &format!("/jobs/{encoded}"), None)
                 .await?;
+            let job = for_agent(job);
             let status = job.get("status").and_then(Value::as_str).unwrap_or("");
             if matches!(status, "done" | "failed" | "cancelled") {
                 let review = self
@@ -106,6 +107,29 @@ impl GatewayClient {
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
     }
+}
+
+/// A job as the main agent needs it: without the subagent's thinking, which
+/// would fill its context, and with any goal a person changed in the dashboard.
+pub fn for_agent(mut job: Value) -> Value {
+    let mut changes = Vec::new();
+    if let Some(messages) = job.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if message["from"] == "dashboard" {
+                changes.push(message["content"].clone());
+            } else if message["role"] == "user" {
+                // The main agent has spoken since: its word is the goal again.
+                changes.clear();
+            }
+            if let Some(fields) = message.as_object_mut() {
+                fields.remove("thought");
+            }
+        }
+    }
+    if !changes.is_empty() {
+        job["goal_changed_by_user"] = Value::Array(changes);
+    }
+    job
 }
 
 /// Complete MCP tool catalog covering every gateway feature.
@@ -269,12 +293,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "continue_job",
-            "description": "Send a follow-up user message to continue a finished subagent session.",
+            "description": "Send a message to a subagent. A finished job continues with its memory. With interrupt=true a running job drops its current step and goes on with the new message in the same run: use it to change the goal without losing the work so far.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Job id." },
-                    "message": { "type": "string", "description": "Follow-up message." },
+                    "message": { "type": "string", "description": "Follow-up message, or the new goal." },
+                    "interrupt": { "type": "boolean", "description": "Reach the job even if it is queued or running (default: false, which answers an error for a running job)." },
                     "wait": { "type": "boolean", "description": "Wait for the continuation run to finish (default: false)." },
                     "wait_timeout_s": { "type": "integer", "description": "Max seconds to wait when wait=true (default: 300)." }
                 },
@@ -535,6 +560,7 @@ async fn execute_tool(client: &GatewayClient, name: &str, args: &Value) -> Resul
             client
                 .call(reqwest::Method::GET, &format!("/jobs/{id}"), None)
                 .await
+                .map(for_agent)
         }
         "wait_job" => {
             let id = require_str(args, "id")?;
@@ -551,7 +577,11 @@ async fn execute_tool(client: &GatewayClient, name: &str, args: &Value) -> Resul
                 .call(
                     reqwest::Method::POST,
                     &format!("/jobs/{id}/messages"),
-                    Some(json!({ "message": message })),
+                    Some(json!({
+                        "message": message,
+                        "interrupt": args.get("interrupt").and_then(Value::as_bool).unwrap_or(false),
+                        "from": "mcp",
+                    })),
                 )
                 .await?;
             if wait {

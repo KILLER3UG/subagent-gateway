@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
-use subagent_gateway::mcp::{encode_component, serve_stdio, GatewayClient};
+use subagent_gateway::mcp::{encode_component, for_agent, serve_stdio, GatewayClient};
 
 #[derive(Parser)]
 #[command(name = "subagent", about = "Control and run tasks on the subagent gateway")]
@@ -177,9 +177,12 @@ enum Command {
         #[arg(long)]
         follow: bool,
     },
-    /// Send a follow-up message to continue a finished job
+    /// Send a message: continue a finished job, or redirect a running one with --interrupt
     Send {
         id: String,
+        /// Reach a running job too: it drops its current step and goes on with this message
+        #[arg(long)]
+        interrupt: bool,
         /// Follow-up message (or use --message-file)
         #[arg(required_unless_present = "message_file", conflicts_with = "message_file")]
         message: Option<String>,
@@ -403,7 +406,7 @@ async fn wait_for(
         }
         let status = job.get("status").and_then(Value::as_str).unwrap_or("");
         if matches!(status, "done" | "failed" | "cancelled") {
-            return Some(job);
+            return Some(for_agent(job));
         }
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return None;
@@ -600,6 +603,9 @@ async fn finish_run(
         }
         print_json(&out);
     } else {
+        for goal in job["goal_changed_by_user"].as_array().into_iter().flatten() {
+            eprintln!("goal changed by the user: {}", goal.as_str().unwrap_or_default());
+        }
         if done {
             if let Some(output) = job.get("output").and_then(Value::as_str) {
                 println!("{output}");
@@ -976,6 +982,7 @@ async fn main() {
         }
         Command::Send {
             id,
+            interrupt,
             message,
             message_file,
             wait,
@@ -995,7 +1002,7 @@ async fn main() {
                 .call(
                     reqwest::Method::POST,
                     &format!("/jobs/{encoded}/messages"),
-                    Some(json!({ "message": text })),
+                    Some(json!({ "message": text, "interrupt": interrupt, "from": "cli" })),
                 )
                 .await
                 .unwrap_or_else(|error| die(error));

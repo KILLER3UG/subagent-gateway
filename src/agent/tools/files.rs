@@ -441,6 +441,69 @@ fn glob_to_regex(glob: &str) -> String {
     out
 }
 
+/// Folders a search skips unless it is pointed at one: build output and
+/// dependencies hold most of a repository's files and none of its code.
+const SKIPPED_DIRS: &[&str] = &[
+    ".git", "target", "node_modules", "dist", "build", ".venv", "venv", "__pycache__", ".next", ".cache",
+];
+
+/// Files one search may open before it stops and says so.
+const MAX_FILES_SCANNED: usize = 20_000;
+
+fn search(root: &Path, regex: &Regex, glob: Option<&Regex>, max_results: usize, max_files: usize) -> String {
+    let mut matches = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    let walker = WalkDir::new(root).into_iter().filter_entry(|entry| {
+        entry.depth() == 0
+            || !(entry.file_type().is_dir()
+                && entry.file_name().to_str().is_some_and(|name| SKIPPED_DIRS.contains(&name)))
+    });
+    for entry in walker.filter_map(Result::ok) {
+        if matches.len() >= max_results {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let file_path = entry.path();
+        if let Some(glob) = glob {
+            let name = file_path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            if !glob.is_match(name) {
+                continue;
+            }
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > 1_000_000 {
+            continue;
+        }
+        if scanned >= max_files {
+            truncated = true;
+            break;
+        }
+        scanned += 1;
+        let Ok(text) = std::fs::read_to_string(file_path) else {
+            continue;
+        };
+        for (number, line) in text.lines().enumerate() {
+            if matches.len() >= max_results {
+                break;
+            }
+            if regex.is_match(line) {
+                let relative = file_path.strip_prefix(root).unwrap_or(file_path);
+                matches.push(format!("{}:{}: {}", relative.display(), number + 1, line.trim()));
+            }
+        }
+    }
+    let mut out = if matches.is_empty() { "no matches".to_string() } else { matches.join("\n") };
+    if truncated {
+        out.push_str(&format!(
+            "\n(stopped after {max_files} files: narrow the search with path or glob)"
+        ));
+    }
+    out
+}
+
 #[async_trait]
 impl Tool for SearchFiles {
     fn spec(&self) -> ToolSpec {
@@ -479,46 +542,63 @@ impl Tool for SearchFiles {
             .map(|pattern| Regex::new(&pattern).map_err(|error| error.to_string()))
             .transpose()?;
         let root = self.sandbox.target(path, true)?;
+        // A walk over a big repository blocks for minutes: keep it off the
+        // async workers, or one search freezes every request to the gateway.
+        tokio::task::spawn_blocking(move || search(&root, &regex, glob.as_ref(), max_results, MAX_FILES_SCANNED))
+            .await
+            .map_err(|error| format!("search failed: {error}"))
+    }
+}
 
-        let mut matches = Vec::new();
-        for entry in WalkDir::new(&root).into_iter().filter_map(Result::ok) {
-            if matches.len() >= max_results {
-                break;
-            }
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let file_path = entry.path();
-            if let Some(glob) = &glob {
-                let name = file_path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("");
-                if !glob.is_match(name) {
-                    continue;
-                }
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.len() > 1_000_000 {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(file_path) else {
-                continue;
-            };
-            for (number, line) in text.lines().enumerate() {
-                if matches.len() >= max_results {
-                    break;
-                }
-                if regex.is_match(line) {
-                    let relative = file_path.strip_prefix(&root).unwrap_or(file_path);
-                    matches.push(format!("{}:{}: {}", relative.display(), number + 1, line.trim()));
-                }
-            }
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (path, text) in files {
+            let full = dir.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
         }
-        Ok(if matches.is_empty() {
-            "no matches".into()
-        } else {
-            matches.join("\n")
-        })
+        dir
+    }
+
+    #[test]
+    fn a_search_skips_build_and_dependency_folders_unless_pointed_at_one() {
+        let dir = tree(&[
+            ("src/main.rs", "fn main() {}"),
+            ("node_modules/pkg/index.js", "needle"),
+            ("target/debug/out.txt", "needle"),
+            (".git/HEAD", "needle"),
+        ]);
+        let regex = Regex::new("needle").unwrap();
+        assert_eq!(search(dir.path(), &regex, None, 50, 100), "no matches");
+        let inside = search(&dir.path().join("node_modules"), &regex, None, 50, 100);
+        assert!(inside.contains("index.js"), "{inside}");
+    }
+
+    #[test]
+    fn a_search_stops_after_its_file_budget_and_says_so() {
+        let files: Vec<(String, &str)> = (0..30).map(|i| (format!("f{i}.txt"), "hay")).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+        let dir = tree(&refs);
+        let out = search(dir.path(), &Regex::new("needle").unwrap(), None, 50, 10);
+        assert!(out.contains("stopped after 10 files"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_long_search_does_not_stall_the_runtime() {
+        let text = "hay\n".repeat(400);
+        let files: Vec<(String, &str)> = (0..4000).map(|i| (format!("d{}/f{i}.txt", i % 40), text.as_str())).collect();
+        let refs: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+        let dir = tree(&refs);
+        let tool = SearchFiles { sandbox: Sandbox::new(dir.path().to_path_buf()) };
+        let search = tokio::spawn(async move { tool.call(serde_json::json!({ "pattern": "needle" })).await });
+        // On this single-threaded runtime a blocking walk would run to the end
+        // before the timer below could fire.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        assert!(!search.is_finished(), "the search blocked the runtime until it finished");
+        assert_eq!(search.await.unwrap().unwrap(), "no matches");
     }
 }

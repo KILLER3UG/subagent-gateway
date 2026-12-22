@@ -134,7 +134,10 @@ pub fn build_tools(ctx: &ToolContext) -> ToolBox {
     );
     tools.insert(
         "search_files".into(),
-        Arc::new(files::SearchFiles { sandbox: sandbox.clone() }),
+        Arc::new(files::SearchFiles {
+            sandbox: sandbox.clone(),
+            cancel: ctx.cancel.clone(),
+        }),
     );
     tools.insert(
         "web_fetch".into(),

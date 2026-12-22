@@ -91,6 +91,12 @@ struct ProviderFile {
     providers: Vec<Provider>,
 }
 
+/// Whether two base URLs name the same server: a saved key goes only to the
+/// URL it was saved for, and a trailing slash does not make a new one.
+pub fn same_url(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
+}
+
 pub struct ProviderRegistry {
     path: PathBuf,
     /// Where pasted keys go when a provider is saved.
@@ -270,17 +276,39 @@ impl ProviderRegistry {
     /// Save a provider. A pasted key in `api_key` goes to the secret store
     /// first, so the file only ever holds its reference; a key the provider
     /// no longer uses is removed from the store once the file is saved.
-    pub fn upsert(&self, mut provider: Provider) -> AppResult<Provider> {
+    pub fn upsert(&self, provider: Provider) -> AppResult<Provider> {
+        // A reference can only have been read from here: that key was kept.
+        let keep_key = provider.api_key_ref.is_some() && provider.api_key.is_none();
+        self.upsert_after_wait(provider, keep_key, None)
+    }
+
+    /// Save a provider built from one read earlier: an API upsert waits on
+    /// network probes in between, while other saves go through.
+    ///
+    /// - `keep_key`: the caller named no key, so the provider keeps its current
+    ///   one. The key fields in `provider` are ignored, as they may be stale.
+    /// - `read_url`: the caller named no URL, and `provider` has this one from
+    ///   the earlier read. If it has changed since, nothing is saved.
+    pub fn upsert_after_wait(
+        &self,
+        mut provider: Provider,
+        keep_key: bool,
+        read_url: Option<&str>,
+    ) -> AppResult<Provider> {
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let current = map.get(&provider.name);
+        if let Some(read_url) = read_url {
+            require_url(&provider.name, current, read_url)?;
+        }
         let old_ref = current.and_then(|existing| existing.api_key_ref.clone());
-        // A save that kept the key it read earlier (an API upsert waits on
-        // network probes before it gets here) may carry a reference another
-        // save has since replaced or deleted. Keep whatever key is current.
-        if provider.api_key_ref.is_some() && provider.api_key_ref != old_ref {
-            provider.api_key_ref = old_ref.clone();
-            provider.api_key_env = current.and_then(|existing| existing.api_key_env.clone());
-            provider.api_key = current.and_then(|existing| existing.api_key.clone());
+        if keep_key {
+            // Decided here, under the lock: another save may have replaced the
+            // key or moved the provider since this one read it. A key stays
+            // with the URL it was saved for, so a different URL gets none.
+            let kept = current.filter(|existing| same_url(&existing.base_url, &provider.base_url));
+            provider.api_key = kept.and_then(|existing| existing.api_key.clone());
+            provider.api_key_ref = kept.and_then(|existing| existing.api_key_ref.clone());
+            provider.api_key_env = kept.and_then(|existing| existing.api_key_env.clone());
         }
         let new_ref = self.secure(&mut provider)?;
         let mut next = map.clone();
@@ -298,23 +326,20 @@ impl ProviderRegistry {
         Ok(provider)
     }
 
+    /// Record what `probed_url` answered. If the provider has moved to another
+    /// URL meanwhile, that says nothing about it and nothing is saved.
     pub fn update_detection(
         &self,
         name: &str,
-        protocol: Option<&str>,
-        discovered: Vec<String>,
-    ) -> AppResult<Provider> {
-        self.update_detection_with_mode(name, protocol, discovered, false)
-    }
-
-    pub fn update_detection_with_mode(
-        &self,
-        name: &str,
+        probed_url: &str,
         protocol: Option<&str>,
         discovered: Vec<String>,
         replace_models: bool,
     ) -> AppResult<Provider> {
         let mut map = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(name) {
+            require_url(name, map.get(name), probed_url)?;
+        }
         let mut next = map.clone();
         let provider = next
             .get_mut(name)
@@ -466,6 +491,17 @@ impl ProviderRegistry {
             last_error.unwrap()
         )))
     }
+}
+
+/// Fail unless the provider still has the URL a slow request started from.
+fn require_url(name: &str, current: Option<&Provider>, url: &str) -> AppResult<()> {
+    if current.is_some_and(|provider| same_url(&provider.base_url, url)) {
+        return Ok(());
+    }
+    Err(AppError::Conflict(format!(
+        "provider {name} was moved to another base URL or deleted while this request was \
+         waiting, so nothing was saved; try again"
+    )))
 }
 
 /// Remove a key the registry no longer refers to. A failure is logged, not

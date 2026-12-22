@@ -46,7 +46,7 @@ enum ProviderCommand {
         /// Read the API key from stdin (keeps it out of shell history)
         #[arg(long, conflicts_with_all = ["api_key", "api_key_env"])]
         api_key_stdin: bool,
-        /// Name of an environment variable holding the API key (servers and CI)
+        /// Name of an environment variable holding the API key (servers and CI); must end in _API_KEY
         #[arg(long, conflicts_with_all = ["api_key", "api_key_stdin"])]
         api_key_env: Option<String>,
         /// Wire protocol: auto, openai_chat, openai_responses, anthropic, gemini, cli

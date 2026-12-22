@@ -7,6 +7,7 @@ use tempfile::TempDir;
 
 use subagent_gateway::config::Settings;
 use subagent_gateway::providers::Provider;
+use subagent_gateway::secrets::SecretBackend;
 use subagent_gateway::skill::LIVE_MARKER;
 use subagent_gateway::state::AppState;
 
@@ -50,6 +51,7 @@ async fn serve(state: AppState) -> String {
 
 fn state_with(dir: &std::path::Path, token: Option<&str>, bind: &str) -> AppState {
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.to_path_buf();
     settings.gateway_token = token.map(str::to_string);
     settings.bind = bind.into();

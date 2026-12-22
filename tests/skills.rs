@@ -13,6 +13,7 @@ use tempfile::TempDir;
 
 use subagent_gateway::config::Settings;
 use subagent_gateway::providers::Provider;
+use subagent_gateway::secrets::SecretBackend;
 use subagent_gateway::state::AppState;
 
 /// The skill body. The marker shows exactly where its text reached.
@@ -80,6 +81,7 @@ async fn fake_model() -> (String, Seen) {
 
 fn make_state(dir: &std::path::Path) -> AppState {
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.to_path_buf();
     settings.gateway_token = None;
     settings.max_parallel = 2;

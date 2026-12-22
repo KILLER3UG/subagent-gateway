@@ -35,6 +35,7 @@ the fly:
       (pipe the key in on stdin; `--api-key` would leave it in shell history)
   - If the key already lives in an environment variable where the gateway runs (servers, CI),
     name it instead: `api_key_env: "OPENAI_API_KEY"` / `--api-key-env OPENAI_API_KEY`.
+    The name must end in `_API_KEY`.
 - **Refresh models & pin defaults:**
   - MCP: `detect_provider({ name: "openai", replace: true })` → `set_provider_model({ name: "openai", default_model: "gpt-4o" })`
   - CLI: `subagent provider fetch-models openai --replace` → `subagent provider set-model openai gpt-4o`

@@ -141,7 +141,7 @@ pub fn tool_definitions() -> Value {
                     "name": { "type": "string", "description": "Unique provider name (no slashes or spaces)." },
                     "base_url": { "type": "string", "description": "Base API URL (e.g. https://api.openai.com/v1, http://localhost:1234/v1)." },
                     "api_key": { "type": "string", "description": "The API key itself (stored in Windows Credential Manager, never echoed back) or a $ENV_VAR reference. Pass empty string to clear a stored key." },
-                    "api_key_env": { "type": "string", "description": "Name of an environment variable holding the API key, for servers and CI (e.g. OPENAI_API_KEY). Never the key itself." },
+                    "api_key_env": { "type": "string", "description": "Name of an environment variable holding the API key, for servers and CI (e.g. OPENAI_API_KEY); it must end in _API_KEY. Never the key itself." },
                     "protocol": { "type": "string", "enum": ["auto", "openai_chat", "openai_responses", "anthropic", "gemini", "cli"], "description": "Wire protocol (default: auto)." },
                     "models": { "type": "array", "items": { "type": "string" }, "description": "Optional explicit model list; leave omitted to auto-discover from GET /models." },
                     "default_model": { "type": "string", "description": "Default model id to use for this provider." },

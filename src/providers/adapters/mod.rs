@@ -197,6 +197,25 @@ pub fn api_key(provider: &Provider) -> Result<Option<String>, ProviderError> {
     }
 }
 
+/// Read a stored key into this copy of the provider, for a job that must keep
+/// working when the saved key is replaced or deleted under it. The copy then
+/// holds the key itself: never save or show it. Returns false when a stored
+/// key could not be read; it is left as it is, so using it reports why.
+pub fn pin_key(provider: &mut Provider) -> bool {
+    if provider.api_key_env.as_deref().is_some_and(|name| !name.is_empty()) {
+        return true;
+    }
+    match provider.api_key_ref.as_deref().map(crate::secrets::read) {
+        None => true,
+        Some(Ok(key)) => {
+            provider.api_key = Some(key);
+            provider.api_key_ref = None;
+            true
+        }
+        Some(Err(_)) => false,
+    }
+}
+
 pub fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         text.to_string()

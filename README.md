@@ -213,14 +213,17 @@ and its key: paste the key in the dashboard, or pass it as `api_key` (API, MCP) 
 (a generic credential named `subagent-gateway/<provider>/<id>`), and `providers.json` holds only a
 reference to it (`"api_key_ref": "keyring:..."`). The key is never sent back by the API, the CLI or
 MCP. Replacing the key, switching to an environment variable or deleting the provider removes the
-stored credential. Keys an older version left in plain text move to Credential Manager the next
-time the gateway starts. On other systems there is no supported store yet: a pasted key stays in
-`providers.json` in plain text, and `GET /providers`, `subagent providers` and the startup log
-flag it.
+stored credential; jobs already queued or running finish with the key they started with. A saved key
+belongs to its base URL: change the URL and the key must be given again. Keys an older version left
+in plain text move to Credential Manager the next time the gateway starts. On other systems there is
+no supported store yet: a pasted key stays in `providers.json` in plain text, and `GET /providers`,
+`subagent providers` and the startup log flag it.
 
 **Environment variables** suit servers and CI: name the variable with `api_key_env` (or use a
 `$ENV_VAR` reference in `api_key`). The variable is read when a job runs, so it can live in the
-gateway's `.env` file; if it is unset, the job fails with a message naming it. Re-registering with
+gateway's `.env` file; if it is unset, the job fails with a message naming it. The name must end in
+`_API_KEY` (or be one a saved provider already uses), so a new provider cannot send some other
+secret from the gateway's environment to its URL. Re-registering with
 just the variable name removes a stored key:
 
 ```bash

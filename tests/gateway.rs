@@ -805,6 +805,7 @@ async fn worker_setup(dir: &TempDir) -> (AppState, JobRequest) {
     std::fs::write(workspace.join("untouched.txt"), "same").unwrap();
 
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.path().join("data");
     settings.gateway_token = None;
     settings.allow_shell = true;
@@ -1266,6 +1267,7 @@ async fn transient_provider_failures_are_retried_with_backoff() {
 
     // Out of retries: the error says so.
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.path().join("strict");
     settings.provider_retries = 1;
     settings.retry_backoff_ms = 10;
@@ -1308,7 +1310,7 @@ async fn an_api_key_can_live_in_an_environment_variable() {
     let stored = state.registry.get("p").unwrap().api_key_ref.unwrap();
 
     // Switching to an env reference drops the stored key.
-    let var = "SUBAGENT_TEST_KEY_ENVREF";
+    let var = "SUBAGENT_TEST_ENVREF_API_KEY";
     let out = register(json!({ "name": "p", "api_key_env": var })).await;
     assert_eq!(out["api_key_source"], format!("env:{var}"));
     let saved = std::fs::read_to_string(dir.path().join("providers.json")).unwrap();
@@ -1519,6 +1521,7 @@ async fn shell_strips_gateway_and_provider_secret_env_vars() {
 fn startup_recovers_orphaned_running_and_queued_jobs() {
     let dir = TempDir::new().unwrap();
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.path().to_path_buf();
     let state1 = AppState::new(settings.clone()).unwrap();
     state1
@@ -1556,6 +1559,7 @@ fn corrupted_providers_json_fails_instead_of_silently_wiping() {
 async fn auth_enforces_token_with_url_decoded_sse_and_blocks_cross_origin() {
     let dir = TempDir::new().unwrap();
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.path().to_path_buf();
     settings.gateway_token = Some("tok+with/special=chars".to_string());
     let state = AppState::new(settings).unwrap();
@@ -1843,6 +1847,7 @@ async fn host_header_dns_rebinding_and_ipv6_ssrf_are_blocked() {
 async fn provider_validation_patch_and_cli_gate_work() {
     let dir = TempDir::new().unwrap();
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.path().to_path_buf();
     settings.gateway_token = None;
     settings.allow_cli_providers = false;
@@ -1969,6 +1974,7 @@ fn install_skill_populates_all_detected_harnesses() {
 async fn dashboard_settings_apply_at_once_persist_and_respect_the_environment() {
     let dir = TempDir::new().unwrap();
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.path().to_path_buf();
     settings.gateway_token = None;
     settings.allow_shell = false;
@@ -2168,6 +2174,11 @@ async fn probe_never_ships_a_saved_or_arbitrary_secret_to_a_new_url() {
     probe(json!({ "name": "cloud" })).await;
     assert!(home_log.lock().unwrap().iter().any(|h| h == "Bearer saved-secret"), "{home_log:?}");
 
+    // So does the same URL written with a trailing slash: saving treats them as one.
+    home_log.lock().unwrap().clear();
+    probe(json!({ "name": "cloud", "base_url": format!("{home}/v1/") })).await;
+    assert!(home_log.lock().unwrap().iter().any(|h| h == "Bearer saved-secret"), "{home_log:?}");
+
     // A new URL does not get the saved key.
     probe(json!({ "name": "cloud", "base_url": format!("{spy}/v1") })).await;
     // "No key" (an empty key) sends none, even for a saved provider.
@@ -2221,6 +2232,7 @@ fn a_whole_number_written_with_a_decimal_point_is_accepted() {
     let dir = TempDir::new().unwrap();
     std::fs::write(dir.path().join("settings.json"), r#"{ "max_parallel": 6.0 }"#).unwrap();
     let mut settings = Settings::from_env();
+    settings.secret_store = SecretBackend::Memory;
     settings.data_dir = dir.path().to_path_buf();
     settings.env_set.clear();
     let state = AppState::new(settings).expect("a 6.0 in settings.json must not stop startup");
@@ -2486,4 +2498,289 @@ async fn changing_a_providers_base_url_drops_its_saved_key() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(state.registry.get("q").unwrap().api_key_env.as_deref(), Some("THIRD_API_KEY"));
+
+    // A pasted key is dropped the same way, and leaves the key store too.
+    let patch = |body: Value| {
+        let request = http.patch(format!("{url}/providers/q")).json(&body);
+        async move { assert_eq!(request.send().await.unwrap().status(), StatusCode::OK) }
+    };
+    patch(json!({ "api_key": "sk-pasted-for-third" })).await;
+    let stored = state.registry.get("q").unwrap().api_key_ref.expect("a stored key");
+    let _cleanup = ForgetOnDrop(Some(stored.clone()));
+    assert_eq!(secrets::read(&stored).unwrap(), "sk-pasted-for-third");
+    patch(json!({ "base_url": "https://fourth.invalid/v1" })).await;
+    let moved = state.registry.get("q").unwrap();
+    assert!(moved.api_key_env.is_none() && moved.api_key.is_none() && moved.api_key_ref.is_none());
+    assert!(secrets::read(&stored).is_err(), "the old URL's key must leave the store");
+}
+
+/// A provider server whose `/v1/models` answers only once the test lets it,
+/// so a save that lists models can be held open mid-flight.
+async fn start_held_server() -> (String, std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>) {
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (enter, wait) = (entered.clone(), release.clone());
+    let app = Router::new().route(
+        "/v1/models",
+        get(move || {
+            let (enter, wait) = (enter.clone(), wait.clone());
+            async move {
+                enter.notify_one();
+                wait.notified().await;
+                Json(json!({ "data": [{ "id": "m" }] }))
+            }
+        }),
+    );
+    (format!("{}/v1", start_fake(app).await), entered, release)
+}
+
+/// Save provider "p" at `held` (key in `key`), start a slow POST that names no
+/// key, apply `patch` while it waits, then let it finish.
+async fn race_a_slow_save(state: &AppState, key: Value, patch: Value) {
+    let (held, entered, release) = start_held_server().await;
+    let api = start_fake(subagent_gateway::api::router(state.clone())).await;
+    let http = reqwest::Client::new();
+    let mut first = json!({ "name": "p", "base_url": held, "protocol": "openai_chat", "models": ["m"] });
+    first.as_object_mut().unwrap().extend(key.as_object().unwrap().clone());
+    let response = http.post(format!("{api}/providers")).json(&first).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // An empty model list makes this save ask the server, which holds it.
+    let slow = http
+        .post(format!("{api}/providers"))
+        .json(&json!({ "name": "p", "base_url": held, "protocol": "openai_chat", "models": [] }))
+        .send();
+    let slow = tokio::spawn(slow);
+    tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("the slow save must reach the server");
+    let response = http.patch(format!("{api}/providers/p")).json(&patch).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    release.notify_one();
+    assert_eq!(slow.await.unwrap().unwrap().status(), StatusCode::OK);
+    assert_eq!(state.registry.get("p").unwrap().base_url, held, "the slow save finished last");
+}
+
+#[tokio::test]
+async fn a_slow_save_never_pairs_its_url_with_another_urls_key() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    race_a_slow_save(
+        &state,
+        json!({ "api_key": "sk-for-a" }),
+        json!({ "base_url": "https://b.invalid/v1", "api_key": "sk-for-b", "models": ["m"] }),
+    )
+    .await;
+    let saved = state.registry.get("p").unwrap();
+    let key = subagent_gateway::providers::adapters::api_key(&saved).unwrap();
+    assert_eq!(key, None, "the key saved for URL B must not be sent to URL A");
+    assert!(saved.api_key_ref.is_none() && saved.api_key.is_none() && saved.api_key_env.is_none());
+}
+
+#[tokio::test]
+async fn a_slow_save_keeps_a_key_pasted_while_it_waited() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    // The slow save read the variable; the same URL then got a pasted key.
+    race_a_slow_save(&state, json!({ "api_key_env": "SLOW_SAVE_API_KEY" }), json!({ "api_key": "sk-newer" })).await;
+    let saved = state.registry.get("p").unwrap();
+    let _cleanup = ForgetOnDrop(saved.api_key_ref.clone());
+    assert_eq!(saved.api_key_env, None, "the old variable must not come back");
+    assert_eq!(
+        subagent_gateway::providers::adapters::api_key(&saved).unwrap().as_deref(),
+        Some("sk-newer")
+    );
+}
+
+/// A chat server that records each request's Authorization header, asks for a
+/// tool on the first turn and answers on the second. `on_first` runs in between.
+async fn start_two_turn_server(
+    on_first: impl Fn() + Clone + Send + Sync + 'static,
+) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    let seen: std::sync::Arc<Mutex<Vec<String>>> = Default::default();
+    let log = seen.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let (log, on_first) = (log.clone(), on_first.clone());
+            async move {
+                // Protocol detection sends an empty body: refuse it as a real server would.
+                if body["messages"].is_null() {
+                    return (StatusCode::BAD_REQUEST, "messages is required").into_response();
+                }
+                let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("none");
+                log.lock().unwrap().push(auth.to_string());
+                if body["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool") {
+                    return answer("finished");
+                }
+                on_first();
+                tool_calls(vec![("list_files", json!({ "path": "." }))])
+            }
+        }),
+    );
+    (format!("{}/v1", start_fake(app).await), seen)
+}
+
+fn replace_key(state: &AppState, key: &str) {
+    let mut provider = state.registry.get("p").unwrap();
+    provider.api_key_ref = None;
+    provider.api_key = Some(key.into());
+    state.registry.upsert(provider).unwrap();
+}
+
+#[tokio::test]
+async fn a_running_job_survives_its_providers_key_being_replaced() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let swap = state.clone();
+    let (url, seen) = start_two_turn_server(move || replace_key(&swap, "sk-new")).await;
+    add_provider(&state, "p", &url, "openai_chat", &["m"]);
+    replace_key(&state, "sk-old");
+
+    let job = run_task(&state, request("two turns")).await;
+    let _cleanup = ForgetOnDrop(state.registry.get("p").unwrap().api_key_ref);
+    assert_eq!(job.status, "done", "{:?}", job.error);
+    assert_eq!(*seen.lock().unwrap(), ["Bearer sk-old", "Bearer sk-old"]);
+
+    // The next job uses the new key.
+    seen.lock().unwrap().clear();
+    let job = run_task(&state, request("after")).await;
+    let _cleanup = ForgetOnDrop(state.registry.get("p").unwrap().api_key_ref);
+    assert_eq!(job.status, "done", "{:?}", job.error);
+    assert_eq!(seen.lock().unwrap()[0], "Bearer sk-new");
+}
+
+#[tokio::test]
+async fn a_queued_job_survives_its_providers_key_being_replaced() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let (url, seen) = start_two_turn_server(|| ()).await;
+    add_provider(&state, "p", &url, "openai_chat", &["m"]);
+    replace_key(&state, "sk-old");
+
+    // Every slot is taken, so the job waits while the key changes.
+    let slots = state.semaphore.clone().acquire_many_owned(2).await.unwrap();
+    let id = subagent_gateway::jobs::submit_job(&state, request("wait"), "test").await.unwrap();
+    replace_key(&state, "sk-new");
+    let _cleanup = ForgetOnDrop(state.registry.get("p").unwrap().api_key_ref);
+    drop(slots);
+    let job = wait_job(&state, &id).await;
+    assert_eq!(job.status, "done", "{:?}", job.error);
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn saving_reads_only_variables_that_look_like_api_keys() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let api = start_fake(subagent_gateway::api::router(state.clone())).await;
+    let http = reqwest::Client::new();
+    // A provider that already uses an oddly named variable (saved by an older
+    // version, or edited into the file) must keep working.
+    let mut old = add_provider(&state, "old", "https://old.invalid/v1", "openai_chat", &["m"]);
+    old.api_key_env = Some("SAVE_TEST_LEGACY_TOKEN".into());
+    state.registry.upsert(old).unwrap();
+
+    let save = |key: Value| {
+        let mut body = json!({ "name": "new", "base_url": "https://new.invalid/v1",
+                               "protocol": "openai_chat", "models": ["m"] });
+        body.as_object_mut().unwrap().extend(key.as_object().unwrap().clone());
+        let request = http.post(format!("{api}/providers")).json(&body);
+        async move { request.send().await.unwrap() }
+    };
+    for key in [
+        json!({ "api_key_env": "SAVE_TEST_SECRET" }),
+        json!({ "api_key": "$SAVE_TEST_SECRET" }),
+        json!({ "api_key": "${SAVE_TEST_SECRET}" }),
+        json!({ "api_key": "$SAVE_TEST_SECRET$SAVE_TEST_API_KEY" }),
+    ] {
+        let response = save(key.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{key}");
+        let error = response.text().await.unwrap();
+        assert!(error.contains("_API_KEY"), "the error must say what to do: {error}");
+        assert!(state.registry.get("new").is_err(), "{key} must not be saved");
+    }
+    for key in [
+        json!({ "api_key_env": "SAVE_TEST_API_KEY" }),
+        json!({ "api_key": "${SAVE_TEST_API_KEY}" }),
+        json!({ "api_key_env": "SAVE_TEST_LEGACY_TOKEN" }),
+    ] {
+        assert_eq!(save(key.clone()).await.status(), StatusCode::OK, "{key}");
+    }
+    let response = http
+        .patch(format!("{api}/providers/old"))
+        .json(&json!({ "timeout_s": 60 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(state.registry.get("old").unwrap().api_key_env.as_deref(), Some("SAVE_TEST_LEGACY_TOKEN"));
+}
+
+#[tokio::test]
+async fn a_queued_job_on_an_undetected_provider_keeps_the_url_and_key_it_started_with() {
+    for change in ["clear the key", "delete it", "move it"] {
+        let dir = TempDir::new().unwrap();
+        let state = make_state(dir.path());
+        let (url, seen) = start_two_turn_server(|| ()).await;
+        add_provider(&state, "p", &url, "auto", &["m"]);
+        replace_key(&state, "sk-old");
+
+        // The protocol is detected when the job starts, after the change.
+        let slots = state.semaphore.clone().acquire_many_owned(2).await.unwrap();
+        let id = subagent_gateway::jobs::submit_job(&state, request("wait"), "test").await.unwrap();
+        let mut provider = state.registry.get("p").unwrap();
+        provider.api_key_ref = None;
+        match change {
+            "delete it" => state.registry.delete("p").unwrap(),
+            "move it" => {
+                provider.base_url = "http://127.0.0.1:9/v1".into();
+                provider.api_key = Some("sk-elsewhere".into());
+                state.registry.upsert(provider).unwrap();
+            }
+            _ => {
+                state.registry.upsert(provider).unwrap();
+            }
+        }
+        let _cleanup = ForgetOnDrop(state.registry.get("p").ok().and_then(|p| p.api_key_ref));
+        drop(slots);
+        let job = wait_job(&state, &id).await;
+        assert_eq!(job.status, "done", "{change}: {:?}", job.error);
+        assert_eq!(*seen.lock().unwrap(), ["Bearer sk-old", "Bearer sk-old"], "{change}");
+        if change == "move it" {
+            let moved = state.registry.get("p").unwrap();
+            assert_eq!(moved.detected_protocol, None, "what one URL speaks says nothing about another");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_slow_request_never_undoes_a_move_it_did_not_see() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let api = start_fake(subagent_gateway::api::router(state.clone())).await;
+    let http = reqwest::Client::new();
+    // A save that names no URL, and a model refresh: both wait on the old URL.
+    for (path, body) in [
+        ("/providers", json!({ "name": "p", "models": [], "timeout_s": 60 })),
+        ("/providers/p/detect?replace=1", json!({})),
+    ] {
+        let (held, entered, release) = start_held_server().await;
+        add_provider(&state, "p", &held, "openai_chat", &["old-model"]);
+        let slow = tokio::spawn(http.post(format!("{api}{path}")).json(&body).send());
+        tokio::time::timeout(Duration::from_secs(10), entered.notified()).await.expect("the request must reach the server");
+        let patch = json!({ "base_url": "https://b.invalid/v1", "api_key": "sk-for-b", "models": ["b-model"] });
+        let response = http.patch(format!("{api}/providers/p")).json(&patch).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        release.notify_one();
+        let response = slow.await.unwrap().unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+
+        let saved = state.registry.get("p").unwrap();
+        let _cleanup = ForgetOnDrop(saved.api_key_ref.clone());
+        assert_eq!(saved.base_url, "https://b.invalid/v1", "{path}: {text}");
+        assert_eq!(saved.models, ["b-model"], "{path}");
+        let key = subagent_gateway::providers::adapters::api_key(&saved).unwrap();
+        assert_eq!(key.as_deref(), Some("sk-for-b"), "{path}");
+        assert_eq!(status, StatusCode::CONFLICT, "{path}: {text}");
+    }
 }

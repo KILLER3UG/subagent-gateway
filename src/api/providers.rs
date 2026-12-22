@@ -10,7 +10,7 @@ use crate::dto::{nullable, ProviderIn, ProviderOut};
 use crate::error::{AppError, AppResult};
 use crate::providers::adapters::{api_key, is_env_name, key_source, NOT_A_VARIABLE_NAME};
 use crate::providers::detect::{detect_protocol, discover_models, models_json_checked, parse_models};
-use crate::providers::Provider;
+use crate::providers::{same_url, Provider};
 use crate::state::AppState;
 
 const VALID_PROTOCOLS: &[&str] = &[
@@ -137,13 +137,16 @@ pub async fn get_one(
 }
 
 async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> AppResult<ProviderOut> {
+    check_key_variable(state, body.api_key.as_deref(), body.api_key_env.as_deref())?;
+    let keep_key = body.api_key.is_none() && body.api_key_env.is_none();
     let existing = state.registry.get(&body.name).ok();
+    // A save that names no URL must not undo a move made while it waits below.
+    let read_url = existing.as_ref().filter(|_| body.base_url.is_none()).map(|p| p.base_url.clone());
     let new_base_url = body
         .base_url
         .clone()
         .or_else(|| existing.as_ref().map(|p| p.base_url.clone()))
         .unwrap_or_default();
-    let same_url = |a: &str, b: &str| a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/');
     let base_url_changed = existing
         .as_ref()
         .is_some_and(|p| !same_url(&p.base_url, &new_base_url));
@@ -224,7 +227,7 @@ async fn apply_upsert(state: &AppState, body: ProviderIn, run_enrich: bool) -> A
         }
     }
     validate(&provider, allow_cli)?;
-    let provider = state.registry.upsert(provider)?;
+    let provider = state.registry.upsert_after_wait(provider, keep_key, read_url.as_deref())?;
     Ok(provider_out(state, &provider))
 }
 
@@ -298,8 +301,9 @@ pub async fn detect_one(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     let detected = detect_protocol(&provider).await;
     let discovered = discover_models(&provider).await;
-    let provider = state.registry.update_detection_with_mode(
+    let provider = state.registry.update_detection(
         &name,
+        &provider.base_url,
         detected.as_deref(),
         discovered,
         replace,
@@ -338,12 +342,32 @@ pub struct ProbeIn {
     pub command: Option<Vec<String>>,
 }
 
-/// A probe sends the key to a URL its caller picks, so it may read only
-/// variables that look like API keys, or ones saved providers already use:
-/// never an arbitrary secret from the gateway's environment.
-fn probe_may_read_env(state: &AppState, name: &str) -> bool {
-    name.to_ascii_uppercase().ends_with("_API_KEY")
-        || state.registry.secret_env_vars().iter().any(|used| used == name)
+/// Probing and saving both send the key to a URL the caller picks, so they may
+/// read only variables that look like API keys, or ones saved providers already
+/// use: never an arbitrary secret from the gateway's environment. The refusal
+/// does not repeat the name, which may be a key pasted into the wrong field.
+fn check_key_variable(state: &AppState, api_key: Option<&str>, api_key_env: Option<&str>) -> AppResult<()> {
+    let named = api_key_env.map(|name| name.trim().trim_start_matches('$'));
+    if named.is_some_and(|name| !name.is_empty() && !is_env_name(name)) {
+        return Err(AppError::BadRequest(NOT_A_VARIABLE_NAME.into()));
+    }
+    let referenced = api_key
+        .and_then(|key| key.strip_prefix('$'))
+        .map(|name| name.trim_start_matches('{').trim_end_matches('}'));
+    let used = state.registry.secret_env_vars();
+    let allowed = |name: &str| {
+        is_env_name(name)
+            && (name.to_ascii_uppercase().ends_with("_API_KEY") || used.iter().any(|known| known == name))
+    };
+    let mut names = named.filter(|name| !name.is_empty()).into_iter().chain(referenced);
+    if names.all(allowed) {
+        return Ok(());
+    }
+    Err(AppError::BadRequest(
+        "the gateway reads API keys only from variables whose name ends in _API_KEY, or ones a saved \
+         provider already uses. Rename the variable, or paste the key itself (api_key) instead"
+            .into(),
+    ))
 }
 
 /// The first `program` on PATH, trying Windows' executable extensions too.
@@ -396,7 +420,7 @@ pub async fn probe(
     });
     if let Some(url) = body.base_url {
         let url = url.trim().to_string();
-        if url != provider.base_url {
+        if !same_url(&url, &provider.base_url) {
             // A saved key goes only to the URL it was saved for: a probe of a
             // new URL must name its key itself, so it cannot ship one elsewhere.
             provider.detected_protocol = None;
@@ -406,6 +430,7 @@ pub async fn probe(
         }
         provider.base_url = url;
     }
+    check_key_variable(&state, body.api_key.as_deref(), body.api_key_env.as_deref())?;
     match (body.api_key, body.api_key_env) {
         // An empty key means "no key", as when saving.
         (Some(key), _) if key.is_empty() => {
@@ -414,34 +439,14 @@ pub async fn probe(
             provider.api_key_env = None;
         }
         (Some(key), _) => {
-            if let Some(reference) = key.strip_prefix('$') {
-                let env = reference.trim_start_matches('{').trim_end_matches('}');
-                if !is_env_name(env) || !probe_may_read_env(&state, env) {
-                    return Err(AppError::BadRequest(
-                        "Test reads only variables named *_API_KEY or ones a saved provider uses. \
-                         Rename it, or save the provider to use it."
-                            .into(),
-                    ));
-                }
-            }
             provider.api_key = Some(key);
             provider.api_key_ref = None;
             provider.api_key_env = None;
         }
         (None, Some(env)) if !env.trim().is_empty() => {
-            let env = env.trim().trim_start_matches('$').to_string();
-            if !is_env_name(&env) {
-                return Err(AppError::BadRequest(NOT_A_VARIABLE_NAME.into()));
-            }
-            if !probe_may_read_env(&state, &env) {
-                return Err(AppError::BadRequest(format!(
-                    "Test reads only variables named *_API_KEY or ones a saved provider uses; \
-                     {env} is neither. Rename it, or save the provider to use it."
-                )));
-            }
             provider.api_key = None;
             provider.api_key_ref = None;
-            provider.api_key_env = Some(env);
+            provider.api_key_env = Some(env.trim().trim_start_matches('$').to_string());
         }
         _ => {}
     }

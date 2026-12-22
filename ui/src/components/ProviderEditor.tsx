@@ -2,11 +2,11 @@ import { useEffect, useState } from "react";
 import { api } from "../api";
 import { joinCommand, PRESETS, PROTOCOLS, splitCommand } from "../providerKit";
 import type { Preset } from "../providerKit";
+import { ENV_NAME, envField, keyFields, keyProblem, sameUrl, urlField } from "../providerKey";
+import type { KeyForm, KeyMode } from "../providerKey";
 import type { ProbeResult, Provider, ProviderInput } from "../types";
 import ModelPicker from "./ModelPicker";
 import { CheckIcon, ChevronLeftIcon, CloseIcon, EyeIcon, PlusIcon, RefreshIcon, StarIcon } from "./icons";
-
-type KeyMode = "env" | "paste" | "none";
 
 interface Props {
   /** Absent when adding a new provider. */
@@ -17,8 +17,6 @@ interface Props {
 }
 
 const NAME_RULE = /^[^\s/\\]+$/;
-/** What an environment variable name looks like; a pasted key never does. */
-const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /** A key the gateway already holds: in its key store, or (without one) in providers.json. */
 const SAVED_KEY_SOURCES = ["keyring", "memory", "file"];
@@ -40,15 +38,14 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
   const [command, setCommand] = useState(joinCommand(existing?.command));
   const [keyMode, setKeyMode] = useState<KeyMode>(initialKeyMode(existing));
   const existingEnv = existing?.api_key_source?.startsWith("env:") ? existing.api_key_source.slice(4) : "";
-  const [keyEnv, setKeyEnv] = useState(existingEnv);
+  const [typedEnv, setTypedEnv] = useState<string | null>(null);
   const [keyValue, setKeyValue] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [movedKey, setMovedKey] = useState(false);
   const hadSavedKey = SAVED_KEY_SOURCES.includes(existing?.api_key_source ?? "");
-  /** The gateway sends a saved key only to the URL it was saved for. */
-  const sameUrl = (a: string, b: string) => a.trim().replace(/\/+$/, "") === b.trim().replace(/\/+$/, "");
   const urlChanged = editing && !sameUrl(baseUrl, existing?.base_url ?? "");
   const hasSavedKey = hadSavedKey && !urlChanged;
+  const keyForm: KeyForm = { mode: keyMode, savedEnv: existingEnv, typedEnv, pasted: keyValue, hadSavedKey, urlChanged };
   /** Where the gateway keeps a pasted key: undefined until known, null for plain text. */
   const [keyStore, setKeyStore] = useState<string | null | undefined>(undefined);
   useEffect(() => {
@@ -66,14 +63,14 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
   const onEnvInput = (value: string) => {
     const trimmed = value.trim().replace(/^\$/, "");
     if (trimmed.length >= 16 && !ENV_NAME.test(trimmed)) {
-      setKeyEnv(existingEnv);
+      setTypedEnv(null);
       setKeyValue(trimmed);
       setKeyMode("paste");
       setShowKey(false);
       setMovedKey(true);
       return;
     }
-    setKeyEnv(value);
+    setTypedEnv(value);
   };
   const [timeout, setTimeoutValue] = useState(existing?.timeout_s ? String(existing.timeout_s) : "");
   const [maxTokens, setMaxTokens] = useState(existing?.max_tokens ? String(existing.max_tokens) : "");
@@ -94,7 +91,7 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
     setCommand(joinCommand(preset.command));
     // Keyed presets start on Paste key; their usual variable is ready under Environment variable.
     setKeyMode(preset.api_key_env ? "paste" : "none");
-    setKeyEnv(preset.api_key_env ?? "");
+    setTypedEnv(preset.api_key_env ?? "");
     setKeyValue("");
     setMaxTokens(preset.max_tokens ? String(preset.max_tokens) : "");
     setModels([]);
@@ -104,22 +101,11 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
     setTab("custom");
   };
 
-  /** Key fields to send: only what changed, so a stored key is never wiped by accident. */
-  const keyFields = (): Pick<ProviderInput, "api_key" | "api_key_env"> => {
-    if (isCli) return {};
-    if (keyMode === "env") {
-      const env = keyEnv.trim().replace(/^\$/, "");
-      return env && (env !== existingEnv || urlChanged) ? { api_key_env: env } : {};
-    }
-    if (keyMode === "paste") return keyValue ? { api_key: keyValue } : {};
-    return existing?.api_key_source ? { api_key: "" } : {};
-  };
-
   const probeInput = (): ProviderInput => ({
     ...(editing ? { name } : {}),
     protocol,
     ...(isCli ? { command: splitCommand(command) } : { base_url: baseUrl.trim() }),
-    ...keyFields(),
+    ...(isCli ? {} : keyFields(keyForm)),
   });
 
   const problem = (): string | null => {
@@ -128,10 +114,8 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
     if (!editing && taken.includes(name.trim())) return `A provider called ${name.trim()} already exists.`;
     if (isCli && splitCommand(command).length === 0) return "Enter the command to run, e.g. claude -p";
     if (!isCli && !/^https?:\/\/\S+$/.test(baseUrl.trim())) return "Enter the base URL, starting with http:// or https://";
-    if (!isCli && keyMode === "env" && !keyEnv.trim()) return "Enter the environment variable that holds the key.";
-    if (!isCli && keyMode === "env" && !ENV_NAME.test(keyEnv.trim().replace(/^\$/, "")))
-      return "A variable name uses only letters, digits and underscores, e.g. OPENAI_API_KEY.";
-    if (!isCli && keyMode === "paste" && !keyValue && !hasSavedKey) return "Paste the API key, or choose another key option.";
+    const keyReason = isCli ? null : keyProblem(keyForm);
+    if (keyReason) return keyReason;
     if (timeout && !(Number(timeout) >= 1)) return "Timeout must be at least 1 second.";
     if (maxTokens && !(Number.isInteger(Number(maxTokens)) && Number(maxTokens) > 0)) return "Max tokens must be a whole number.";
     return null;
@@ -168,8 +152,8 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
     setError(null);
     const input: ProviderInput = {
       protocol,
-      ...(isCli ? { command: splitCommand(command) } : { base_url: baseUrl.trim() }),
-      ...keyFields(),
+      ...(isCli ? { command: splitCommand(command) } : urlField(baseUrl, keyForm, editing)),
+      ...(isCli ? {} : keyFields(keyForm)),
       // An emptied field on a saved provider clears its value; on a new one it is just left out.
       ...(timeout ? { timeout_s: Number(timeout) } : editing && existing?.timeout_s != null ? { timeout_s: null } : {}),
       ...(maxTokens ? { max_tokens: Number(maxTokens) } : editing && existing?.max_tokens != null ? { max_tokens: null } : {}),
@@ -319,8 +303,17 @@ export default function ProviderEditor({ existing, taken, onSaved, onCancel }: P
                   </div>
                   {keyMode === "env" && (
                     <>
-                      <input value={keyEnv} onChange={(e) => onEnvInput(e.target.value)} placeholder="OPENAI_API_KEY" spellCheck={false} className="mono" />
-                      <span className="st-help">For servers and CI: the gateway reads the key from this variable when a job runs. Set it in .env and restart the gateway.</span>
+                      <input
+                        value={envField(keyForm)}
+                        onChange={(e) => onEnvInput(e.target.value)}
+                        placeholder={urlChanged && existingEnv ? "New URL: enter the variable again" : "OPENAI_API_KEY"}
+                        spellCheck={false}
+                        className="mono"
+                      />
+                      <span className="st-help">
+                        For servers and CI: the gateway reads the key from this variable when a job runs. Its name must end in _API_KEY.
+                        Set it in .env and restart the gateway.
+                      </span>
                     </>
                   )}
                   {keyMode === "paste" && (

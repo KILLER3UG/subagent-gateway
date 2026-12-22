@@ -12,6 +12,7 @@ use crate::agent::{run_subagent, RetryPolicy, RunResult};
 use crate::dto::JobRequest;
 use crate::error::{AppError, AppResult};
 use crate::messages::Message;
+use crate::providers::adapters::pin_key;
 use crate::providers::detect::{detect_protocol, discover_models};
 use crate::providers::Provider;
 use crate::review::{build_report, snapshot_async, RunEvidence, Snapshot};
@@ -34,6 +35,22 @@ struct JobParams {
     cancel: Arc<AtomicBool>,
 }
 
+/// The provider and model for a job, with the key read once: the job keeps the
+/// URL and key it was started with, whatever happens to the saved provider.
+fn resolve_with_key(
+    state: &AppState,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> AppResult<(Provider, String)> {
+    let mut resolved = state.registry.resolve(provider, model)?;
+    if !pin_key(&mut resolved.0) {
+        // The key may have been replaced since that line: look once more.
+        resolved = state.registry.resolve(provider, model)?;
+        pin_key(&mut resolved.0);
+    }
+    Ok(resolved)
+}
+
 pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> AppResult<String> {
     if request.task.trim().is_empty() {
         return Err(AppError::BadRequest("task cannot be empty".into()));
@@ -49,9 +66,8 @@ pub async fn submit_job(state: &AppState, request: JobRequest, source: &str) -> 
         }
     }
     let skills = resolve(&request.skills, &state.skills)?;
-    let (provider, model) = state
-        .registry
-        .resolve(request.provider.as_deref(), request.model.as_deref())?;
+    let (provider, model) =
+        resolve_with_key(state, request.provider.as_deref(), request.model.as_deref())?;
     if provider.effective_protocol() == "cli" {
         check_cli_skills(&skills)?;
     }
@@ -121,9 +137,7 @@ pub async fn continue_job(state: &AppState, job_id: &str, message: &str) -> AppR
         .store
         .get_job(job_id)?
         .ok_or_else(|| AppError::NotFound(format!("unknown job: {job_id}")))?;
-    let (provider, model) = state
-        .registry
-        .resolve(Some(&job.provider), Some(&job.model))?;
+    let (provider, model) = resolve_with_key(state, Some(&job.provider), Some(&job.model))?;
     // Before the job is marked running, so a failure here cannot strand it.
     let skills = state.store.job_skills(job_id)?;
     // Atomically transition from terminal -> running so two concurrent
@@ -536,9 +550,18 @@ async fn execute_job(
             } else {
                 Vec::new()
             };
-            provider = state
-                .registry
-                .update_detection(&provider.name, Some(&detected), discovered)?;
+            // Saved for the next job only: this one keeps its own copy, and
+            // the provider may have been moved or deleted since.
+            if let Err(error) = state.registry.update_detection(
+                &provider.name,
+                &provider.base_url,
+                Some(&detected),
+                discovered,
+                false,
+            ) {
+                tracing::warn!("job {job_id}: did not save the detected protocol: {error}");
+            }
+            provider.detected_protocol = Some(detected.clone());
             emit(state, job_id, "job", json!({ "detected_protocol": detected }));
         }
     }
